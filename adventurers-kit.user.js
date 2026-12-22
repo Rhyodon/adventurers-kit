@@ -1,0 +1,2143 @@
+// ==UserScript==
+// @name         Adventurer's Kit for D&D Beyond
+// @namespace    adventurers-kit
+// @version      2.5.0
+// @description  Table helpers for D&D Beyond character sheets (2024 rules): Wild Shape panel with merged stat block, HP and spells, companion menu, and a Rage menu for barbarians.
+// @match        https://www.dndbeyond.com/characters/*
+// @match        https://www.dndbeyond.com/profile/*/characters/*
+// @grant        none
+// @inject-into  content
+// @run-at       document-idle
+// @connect      character-service.dndbeyond.com
+// @connect      auth-service.dndbeyond.com
+// @noframes
+// @homepageURL  https://github.com/Rhyodon/adventurers-kit
+// @supportURL   https://github.com/Rhyodon/adventurers-kit/issues
+// @updateURL    https://raw.githubusercontent.com/Rhyodon/adventurers-kit/main/adventurers-kit.meta.js
+// @downloadURL  https://raw.githubusercontent.com/Rhyodon/adventurers-kit/main/adventurers-kit.user.js
+// ==/UserScript==
+
+/*
+Adventurer's Kit for D&D Beyond (formerly "D&D Beyond Wild Shape Helper (mobile)").
+Unofficial fan project, not affiliated with Wizards of the Coast or D&D Beyond.
+Reads your character from D&D Beyond with your own login. Nothing is sent anywhere else. By default nothing is written back;
+with the opt-in "Sync with D&D Beyond" switch, uses, HP, spell slots, the active form, companion HP and Rage uses are saved
+to your character through D&D Beyond's unofficial character service.
+Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optional house rule for the attack bonus
+(your Proficiency Bonus + the beast's higher of STR/DEX modifier, or the beast's own bonus if higher), switchable in the panel.
+*/
+
+(function () {
+  'use strict';
+  if (window.__ddbDeLoaded) return;
+  window.__ddbDeLoaded = true;
+
+  const DICT_RAW = {};
+
+  // Glossar aus dem Modul ddb_de (-). Hat Vorrang vor dem Wörterbuch.
+  const GLOSSAR = {};
+
+  // Kürzel, die ddb_de nicht kennt. Hier lassen sich auch eigene Begriffe ergänzen (Englisch klein schreiben).
+  const OVERRIDES = {
+    'ac': 'RK', 'hp': 'TP', 'dc': 'SG', 'pb': 'ÜB', 'cr': 'HG', 'xp': 'EP',
+    'ft': 'Fuß', 'lb': 'Pfund', 'lbs': 'Pfund'
+  };
+
+  // Vom Spieler eingegebene Texte und Eingabefelder bleiben unangetastet.
+  const SKIP = 'script,style,noscript,textarea,input,iframe,[contenteditable="true"],[contenteditable=""],' +
+    '.notranslate,[translate="no"],[class*="character-name"],[class*="character-tidbits__heading"],' +
+    '[class*="character-header-info__content"] h1,[class*="notes__note"],#ddb-de-host';
+
+  // ---------- Einstellungen ----------
+  // In der englischen Fassung (nur Wild Shape, ohne Übersetzung) ist WILD_ONLY true.
+  const WILD_ONLY = true;
+  const KEY = WILD_ONLY ? 'ddbWildSettings' : 'ddbDeSettings';
+  const cfg = WILD_ONLY ? { de: false, si: false, house: true, sync: false, theme: 'auto', y: 45 } : { de: true, si: true, clean: true, short: false, house: true, sync: false, theme: 'auto', y: 45 };
+  try { Object.assign(cfg, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) { /* Standardwerte */ }
+  if (WILD_ONLY) cfg.de = false;
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(cfg)); } catch (e) { /* egal */ } };
+
+  // ---------- Wörterbuch ----------
+  const norm = s => s.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
+  const dict = new Map();
+  for (const k of Object.keys(DICT_RAW)) dict.set(norm(k), DICT_RAW[k]);
+  const own = new Map();    // eigene Begriffe ohne Zauber
+  const spells = new Map();
+  const species = new Map();
+  for (const cat of Object.keys(GLOSSAR)) {
+    for (const k of Object.keys(GLOSSAR[cat])) {
+      const n = norm(k);
+      (cat === 'Zauber' ? spells : own).set(n, GLOSSAR[cat][k]);
+      if (cat === 'Spezies') species.set(n, GLOSSAR[cat][k]);
+    }
+  }
+  for (const k of Object.keys(OVERRIDES)) own.set(norm(k), OVERRIDES[k]);
+  let context = ''; // 'spell' oder 'species', je nach Stelle auf dem Bogen
+
+  function find(text) {
+    const n = norm(text);
+    const upper = /^\s*[A-Z]/.test(text);
+    if (context === 'spell') {
+      if (spells.has(n)) return [spells.get(n), true];
+      const bare = n.replace(/^[a-z]+'s /, ''); // "Tasha's Hideous Laughter" -> "Hideous Laughter"
+      if (bare !== n && spells.has(bare)) return [spells.get(bare), true];
+    }
+    if (context === 'species' && species.has(n)) return [species.get(n), true];
+    if (own.has(n)) return [own.get(n), true];
+    // Kleingeschriebene Einzelwörter ("fly", "jump") sind im Fließtext meist keine Zaubernamen.
+    if (spells.has(n) && (upper || !dict.has(n))) return [spells.get(n), true];
+    return dict.has(n) ? [dict.get(n), false] : null;
+  }
+
+  function lookup(text) {
+    const hit = find(text);
+    if (!hit) return null;
+    let v = hit[0];
+    if (!hit[1] && v.length > 3 && /[^.]\.$/.test(v) && !/\.\s*$/.test(text)) v = v.slice(0, -1);
+    const t = text.trim();
+    if (t.length > 3 && hit[1] && /[A-Z]/.test(t) && t === t.toUpperCase()) return v.toUpperCase();
+    if (/^[A-Z]/.test(t)) v = v.charAt(0).toUpperCase() + v.slice(1);
+    return v;
+  }
+
+  // ---------- Maßeinheiten (Umrechnung wie in den deutschen Regelwerken: 5 Fuß = 1,5 m) ----------
+  const UNITS = [
+    // [Muster, Faktor, metrisch lang (Englisch, Mehrzahl), Kurzform oder null]
+    [/^(?:feet|foot)$/i, 0.3, 'meters', null],
+    [/^ft\.?$/i, 0.3, null, 'm'],
+    [/^miles?$/i, 1.5, 'kilometers', null],
+    [/^mi\.$/i, 1.5, null, 'km'],
+    [/^inch(?:es)?$/i, 2.5, 'centimeters', null],
+    [/^in\.$/i, 2.5, null, 'cm'],
+    [/^pounds?$/i, 0.5, 'kilograms', null],
+    [/^lbs?\.?$/i, 0.5, null, 'kg'],
+    [/^ounces?$/i, 30, 'grams', null],
+    [/^gallons?$/i, 4, 'liters', null],
+    [/^pints?$/i, 0.5, 'liters', null]
+  ];
+  const METRIC_DE = { meters: 'Meter', kilometers: 'Kilometer', centimeters: 'Zentimeter', kilograms: 'Kilogramm', grams: 'Gramm', liters: 'Liter' };
+  // Falls es für "meters away ..." keinen Eintrag gibt: Eintrag mit "feet away ..." nehmen und die Einheit tauschen.
+  const IMPERIAL = {
+    meters: [['feet', 'foot'], /^Fuß/i], kilometers: [['miles', 'mile'], /^Meilen?/i],
+    centimeters: [['inches', 'inch'], /^Zoll/i], kilograms: [['pounds', 'pound'], /^Pfund/i]
+  };
+  const NUM = '\\d+(?:,\\d{3})*(?:\\.\\d+)?';
+  const UNIT = '(?:feet|foot|ft\\.?|miles?|mi\\.|inch(?:es)?|in\\.|pounds?|lbs?\\.?|ounces?|gallons?|pints?)';
+  const RE_MEASURE = new RegExp('(?:(' + NUM + ')(\\s*(?:/|to|by|or|and|\\u2013|\\u00d7)\\s*))?(' + NUM + ')(\\s*-\\s*|\\s*)(' + UNIT + ')(?![A-Za-z])', 'gi');
+
+  const unitOf = u => UNITS.find(x => x[0].test(u));
+  const toNum = s => parseFloat(s.replace(/,/g, ''));
+  function fmt(n) {
+    n = Math.round(n * 100) / 100;
+    return cfg.de ? n.toLocaleString('de-DE') : String(n);
+  }
+
+  function metric(text) {
+    return text.replace(RE_MEASURE, (all, a, sep, b, gap, u) => {
+      const unit = unitOf(u);
+      if (!unit) return all;
+      let first = '';
+      let value = toNum(b);
+      if (a !== undefined) {
+        if (/\//.test(sep) && /^(?:2|3|4|8)$/.test(b) && toNum(a) < toNum(b)) value = toNum(a) / toNum(b); // 1/2 mile
+        else first = fmt(toNum(a) * unit[1]) + sep;
+      }
+      return first + fmt(value * unit[1]) + (gap || ' ') + (unit[3] || (!cfg.de && /-/.test(gap) ? unit[2].slice(0, -1) : unit[2]));
+    });
+  }
+
+  // ---------- Übersetzung ----------
+  const RE_PHRASE = /[A-Za-zÀ-ž]+(?:[ '\u2019-][A-Za-zÀ-ž]+)*/g;
+
+  const DBG = window.__ddbDeDebug || null; // nur für Tests
+  function phrase(p) {
+    if (p.length === 1) return p;
+    const hit = lookup(p);
+    if (hit !== null) { if (DBG) DBG.hit.push(p); return hit; }
+    const m = /^([a-z]+)([ -].*)?$/.exec(p);
+    if (m && METRIC_DE[m[1]]) {
+      const rest = m[2] || '';
+      const imp = IMPERIAL[m[1]];
+      if (imp) {
+        for (const w of imp[0]) {
+          const v = lookup(w + rest);
+          if (v !== null && imp[1].test(v)) return v.replace(imp[1], METRIC_DE[m[1]]);
+        }
+      }
+      return METRIC_DE[m[1]] + (rest ? rest[0] + phrase(rest.slice(1)) : '');
+    }
+    if (DBG) DBG.miss.push(p);
+    return p;
+  }
+
+  // Bereits deutsche Einschübe vor der Satzteil-Übersetzung schützen, damit sie nicht mit englischen Wörtern verschmelzen.
+  let kept = [];
+  const keep = v => '\uE000' + String.fromCharCode(0xE100 + kept.push(v) - 1) + '\uE001';
+  const unkeep = t => t.replace(/\uE000([\uE100-\uEFFF])\uE001/g, (_, c) => kept[c.charCodeAt(0) - 0xE100]);
+  const ORD = '(\\d+)(?:st|nd|rd|th)';
+
+  // D&D-Beyond-Kürzel wie in ddb_de: 10m = 10 Minuten (nicht Meter), 8h, 1Rnd, 3rd Level, Ordnungszahlen
+  const RE_SLOT_OF = new RegExp('\\bspell slots? of ' + ORD + ' level\\b', 'gi');
+  const RE_LEVEL_SLOT = new RegExp('\\b' + ORD + '[ -]level spell slots?\\b', 'gi');
+  const RE_LEVEL_SPELL = new RegExp('\\b' + ORD + '[ -]level spells?\\b', 'gi');
+  const RE_LEVEL_LABEL = new RegExp('\\b' + ORD + '[ -](LEVEL|Level)\\b', 'g');
+  const RE_LEVEL = new RegExp('\\b' + ORD + '[ -]level\\b', 'g');
+  const RE_ORD = new RegExp('\\b' + ORD + '\\b', 'g');
+  function abbreviations(t) {
+    return t.replace(/\b(\d+)m\b/g, (_, n) => keep(n + ' Min.')).replace(/\b(\d+)h\b/g, (_, n) => keep(n + ' Std.'))
+      .replace(/\b(\d+)Rnd\b/gi, (_, n) => keep(n + ' Rd.'))
+      .replace(RE_SLOT_OF, (_, n) => keep('Zauberplatz des ' + n + '. Grades'))
+      .replace(RE_LEVEL_SLOT, (_, n) => keep('Zauberplatz des ' + n + '. Grades'))
+      .replace(RE_LEVEL_SPELL, (_, n) => keep('Zauber des ' + n + '. Grades'))
+      .replace(RE_LEVEL_LABEL, (_, n, l) => keep((l === 'LEVEL' ? 'GRAD ' : 'Grad ') + n))
+      .replace(RE_LEVEL, (_, n) => keep(n + '. Stufe'))
+      .replace(RE_ORD, (_, n) => keep(n + '.'));
+  }
+
+  // Kurze Füllwörter, die zwischen Zahlen und Einheiten übrig bleiben ("20/60 ft. and a 15-foot cone")
+  const FILLER = { 'and a': 'und ein', 'and an': 'und ein', 'or a': 'oder ein', 'or an': 'oder ein', 'and': 'und', 'or': 'oder',
+    'to': 'bis', 'by': 'mal', 'a': 'ein', 'an': 'ein', 'and up to': 'und bis zu', 'or more': 'oder mehr', 'or less': 'oder weniger',
+    'per': 'pro', 'each': 'je', 'away': 'entfernt', 'apart': 'voneinander entfernt', 'wide': 'breit', 'long': 'lang', 'high': 'hoch',
+    'tall': 'hoch', 'deep': 'tief', 'thick': 'dick', 'in diameter': 'Durchmesser', 'in radius': 'Radius' };
+  function filler(t) {
+    // nur zwischen Zahlen/Einheiten, also direkt nach einer Ziffer oder einem Maß und vor einer Ziffer oder am Ende
+    return t.replace(/(\d(?:\s*(?:m|km|cm|kg|Meter|Kilometer|Zentimeter|Kilogramm|Liter))?\.?\s+)([a-z]+(?: [a-z]+){0,2})(?=\s+\d|\s*[,.;)]|\s*$)/g,
+      (all, pre, w) => (FILLER[w] ? pre + keep(FILLER[w]) : all));
+  }
+
+  function convert(text) {
+    let t = text;
+    kept = [];
+    if (cfg.de) {
+      let whole = lookup(t);
+      // ganze Sätze aus dem Wörterbuch nennen Fuß: bei metrischer Anzeige in Meter umrechnen
+      if (whole !== null && cfg.si) whole = whole.replace(/(\d+)(\s|-)Fuß/g, (_, n, g) => fmt(+n * 0.3) + g + 'Meter');
+      if (whole !== null) return /^\s*/.exec(t)[0] + whole + /\s*$/.exec(t)[0];
+    }
+    if (cfg.de) t = abbreviations(t).replace(/\breach(?=\s+\d)/g, () => keep('Reichweite'));
+    if (cfg.si) t = metric(t);
+    if (cfg.de) {
+      t = filler(t);
+      t = t.replace(RE_PHRASE, phrase);
+      t = t.replace(/(^|[^A-Za-zÀ-ž0-9])(\d*)d(\d+)(?![A-Za-z0-9])/g, '$1$2W$3');
+      t = t.replace(/\b[VSM](?:\s*[,/]\s*[VSM])+\b/g, m => m.replace('S', 'G')); // Komponenten V/S/M -> V/G/M
+    }
+    return unkeep(t).replace(/(\d)\.\.(?!\.)/g, '$1.');
+  }
+
+  // ---------- Textknoten ----------
+  const seen = new WeakMap(); // Knoten -> Originaltext
+  const origOf = n => (seen.has(n) ? seen.get(n) : n.nodeValue);
+  const RE_LABEL = /^\s*(ft\.?|lbs?\.?|mi\.)\s*$/i;
+  const RE_NUMBER = /^\s*\d+(?:,\d{3})*(?:\.\d+)?\s*$/;
+
+  function neighbour(node, dir) {
+    const parent = node.parentElement;
+    const root = parent && (parent.parentElement || parent);
+    if (!root) return null;
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    w.currentNode = node;
+    let n;
+    while ((n = dir > 0 ? w.nextNode() : w.previousNode())) if (n.nodeValue.trim()) return n;
+    return null;
+  }
+
+  function wanted(node, orig) {
+    if (RE_NUMBER.test(orig)) { // Zahl und Einheit stehen oft in getrennten Elementen
+      if (!cfg.si) return orig;
+      const next = neighbour(node, 1);
+      const label = next && RE_LABEL.exec(origOf(next));
+      if (label) return fmt(toNum(orig.trim()) * unitOf(label[1])[1]);
+      if (node.parentElement.closest('[class*="range-value-close"]')) return fmt(toNum(orig.trim()) * 0.3);
+      return orig;
+    }
+    const label = RE_LABEL.exec(orig);
+    if (label) {
+      const prev = neighbour(node, -1);
+      if (cfg.si && prev && /^\s*(?:\d[\d,.]*|--)\s*$/.test(origOf(prev))) return orig.replace(label[1], unitOf(label[1])[3]);
+      return convert(cfg.de ? orig.replace('.', '') : orig);
+    }
+    if (cfg.si && /^\s*\(\d+\)\s*$/.test(orig) && node.parentElement.closest('[class*="range-value-long"]')) {
+      return orig.replace(/\d+/, d => fmt(d * 0.3));
+    }
+    if (cfg.si && node.parentElement.closest('[class*="note-components__component"]')) {
+      orig = orig.replace(/\((\d+)\/(\d+)\)/g, (_, a, b) => '(' + fmt(a * 0.3) + '/' + fmt(b * 0.3) + ')');
+    }
+    return convert(orig);
+  }
+
+  function handle(node) {
+    const parent = node.parentElement;
+    if (!parent || !node.nodeValue.trim() || parent.closest(SKIP)) return;
+    const orig = origOf(node);
+    if (!/[A-Za-z\d]/.test(orig)) return;
+    context = parent.closest('[class*="spell-name"]') ? 'spell'
+      : parent.closest('[class*="character-summary"],[class*="__race"],[class*="__species"]') ? 'species' : '';
+    const out = wanted(node, orig);
+    context = '';
+    seen.set(node, orig);
+    let shown = out;
+    if (cfg.de && cfg.short) shown = SHORT[out.trim()] ? out.replace(out.trim(), SHORT[out.trim()]) : out;
+    if (shown !== node.nodeValue) node.nodeValue = shown;
+    if (cfg.de && /^\s*[A-Za-zÀ-ž\u00AD]{9,}\s*$/.test(shown) && shown.trim() !== orig.trim()) fitLater(node);
+  }
+
+  // ---------- Zu lange Wörter in engen Feldern ("Geschicklichkeit" im Attributkasten) ----------
+  // Optional: Attributnamen als Kürzel wie im deutschen Charakterbogen
+  const SHORT = { 'Stärke': 'STÄ', 'Geschicklichkeit': 'GES', 'Konstitution': 'KON', 'Intelligenz': 'INT', 'Weisheit': 'WEI', 'Charisma': 'CHA',
+    'STÄRKE': 'STÄ', 'GESCHICKLICHKEIT': 'GES', 'KONSTITUTION': 'KON', 'INTELLIGENZ': 'INT', 'WEISHEIT': 'WEI', 'CHARISMA': 'CHA' };
+  // Trennstellen, falls Verkleinern allein nicht reicht
+  const HYPHEN = { 'geschicklichkeit': 'Geschick-lichkeit', 'konstitution': 'Konsti-tution', 'intelligenz': 'Intelli-genz',
+    'fingerfertigkeit': 'Finger-fertigkeit', 'heimlichkeit': 'Heimlich-keit', 'nachforschungen': 'Nach-forschungen',
+    'überlebenskunst': 'Überlebens-kunst', 'einschüchtern': 'Ein-schüchtern', 'wahrnehmung': 'Wahr-nehmung', 'motiv erkennen': 'Motiv erkennen',
+    'tierumgang': 'Tier-umgang', 'religion': 'Reli-gion', 'akrobatik': 'Akro-batik', 'athletik': 'Ath-letik', 'täuschung': 'Täu-schung',
+    'überzeugen': 'Über-zeugen', 'auftreten': 'Auf-treten', 'naturkunde': 'Natur-kunde', 'geschichte': 'Ge-schichte' };
+  const fitted = new Set();
+  const pending = new Set();
+  let fitQueued = false;
+  function fitLater(node) {
+    pending.add(node);
+    if (!fitQueued) { fitQueued = true; requestAnimationFrame(fitAll); }
+  }
+  function textWidth(node) {
+    const rg = document.createRange();
+    rg.selectNodeContents(node);
+    return rg.getBoundingClientRect().width;
+  }
+  // Verfügbare Breite: das engste umgebende Element. Viele Felder auf D&D Beyond schrumpfen auf ihren Text
+  // (Flexbox), die echte Grenze ist dann erst ein paar Ebenen höher, etwa der Rahmen des Attributkastens.
+  const inAbility = el => !!el.closest('[class*="ability-summary"],[class*="AbilitySummary"],[class*="ability_"],[class*="abilityScore"]');
+  function room(el) {
+    let best = Infinity;
+    let box = el;
+    for (let i = 0; box && i < 6; i++, box = box.parentElement) {
+      const cs = getComputedStyle(box);
+      if (cs.display === 'inline' || cs.display === 'contents') continue;
+      const w = box.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      if (w > 0 && w < best) best = w;
+    }
+    // Im Attributkasten sitzt das Wort in einem verzierten Rahmen: etwas Luft lassen.
+    if (inAbility(el)) best *= 0.88;
+    return best;
+  }
+  function fit(node) {
+    const el = node.parentElement;
+    if (!el || !node.isConnected) return;
+    if (!el.dataset.ddbDeFs) el.dataset.ddbDeFs = getComputedStyle(el).fontSize;
+    const base = parseFloat(el.dataset.ddbDeFs);
+    el.style.fontSize = '';
+    node.nodeValue = node.nodeValue.replace(/\u00AD/g, '');
+    const max = room(el);
+    if (!(max > 0) || textWidth(node) <= max + 0.5) return;
+    fitted.add(el);
+    const ability = inAbility(el);
+    for (let k = 0.95; k >= (ability ? 0.6 : 0.7) - 0.001; k -= 0.05) {
+      el.style.fontSize = (base * k).toFixed(1) + 'px';
+      if (textWidth(node) <= max + 0.5) return;
+    }
+    // Reicht das nicht, darf das Wort an einer sinnvollen Stelle umbrechen.
+    // Im Attributkasten bleibt das Wort einzeilig, ein Umbruch würde den Kasten verschieben.
+    const word = node.nodeValue.trim();
+    const h = !ability && HYPHEN[word.toLowerCase()];
+    if (h) {
+      const cut = h.indexOf('-');
+      node.nodeValue = node.nodeValue.replace(word, word.slice(0, cut) + '\u00AD' + word.slice(cut));
+      el.style.whiteSpace = 'normal';
+      el.style.hyphens = 'manual';
+    }
+  }
+  function fitAll() {
+    fitQueued = false;
+    const list = [...pending];
+    pending.clear();
+    collect(observer.takeRecords()); // Änderungen der Seite nicht verlieren
+    list.forEach(fit);
+    observer.takeRecords(); // eigene Änderungen verwerfen
+    schedule();
+  }
+  function unfitAll() {
+    for (const el of fitted) { el.style.fontSize = ''; el.style.whiteSpace = ''; el.style.hyphens = ''; }
+    fitted.clear();
+  }
+  let resizeTimer = 0;
+  addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { unfitAll(); rescan(); }, 200);
+  });
+
+  const placeholders = new WeakMap();
+  function scan(root) {
+    if (root.nodeType === 3) {
+      handle(root);
+      // Ändert sich nur eine Hälfte von "30" + "ft.", muss die andere mitgeprüft werden.
+      for (const d of [-1, 1]) { const n = neighbour(root, d); if (n) handle(n); }
+      return;
+    }
+    if (root.nodeType !== 1) return;
+    const list = [];
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) list.push(w.currentNode);
+    list.forEach(handle);
+    const inputs = [...root.querySelectorAll('input[placeholder],textarea[placeholder]')];
+    if (root.matches('input[placeholder],textarea[placeholder]')) inputs.push(root);
+    for (const i of inputs) {
+      if (!placeholders.has(i)) placeholders.set(i, i.placeholder);
+      const o = placeholders.get(i);
+      i.placeholder = cfg.de ? (lookup(o) || o) : o;
+    }
+  }
+
+  // ---------- Beobachten: übersetzt alles, was die Seite nachlädt oder ändert ----------
+  const dirty = new Set();
+  let queued = false;
+  const observer = new MutationObserver(records => { collect(records); schedule(); });
+
+  function collect(records) {
+    for (const r of records) {
+      if (r.type === 'characterData') { seen.delete(r.target); dirty.add(r.target); }
+      else r.addedNodes.forEach(n => dirty.add(n));
+    }
+  }
+  function schedule() {
+    if (queued || !dirty.size) return;
+    queued = true;
+    setTimeout(flush, 30);
+  }
+  function flush() {
+    queued = false;
+    collect(observer.takeRecords());
+    const work = [...dirty];
+    dirty.clear();
+    for (const n of work) if (n.isConnected) scan(n);
+    observer.takeRecords(); // eigene Änderungen verwerfen
+  }
+  function rescan() {
+    unfitAll();
+    collect(observer.takeRecords());
+    dirty.clear();
+    scan(document.body);
+    document.documentElement.toggleAttribute('data-ddb-de-clean', cfg.clean);
+    observer.takeRecords();
+  }
+
+  // ---------- Overlay ----------
+  function buildOverlay() {
+    const host = document.createElement('div');
+    host.id = 'ddb-de-host';
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `<style>
+      :host{all:initial}
+      *{box-sizing:border-box;font-family:system-ui,sans-serif}
+      #tab{position:fixed;left:0;z-index:2147483646;width:36px;height:44px;padding:0;border:1px solid #777;border-left:0;
+        border-radius:0 10px 10px 0;background:#1d2226;color:#fff;font-size:13px;font-weight:700;opacity:.8;touch-action:none;cursor:pointer}
+      #tab[aria-expanded=true]{opacity:1}
+      #box{position:fixed;left:44px;z-index:2147483646;width:min(270px,calc(100vw - 56px));padding:6px 14px;border:1px solid #777;border-radius:12px;
+        background:#1d2226;color:#fff;box-shadow:0 6px 24px rgba(0,0,0,.45)}
+      #box[hidden]{display:none}
+      label{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;font-size:15px}
+      input{width:22px;height:22px;margin:0;accent-color:#e0463c}
+      button:focus-visible,input:focus-visible{outline:2px solid #fff;outline-offset:2px}
+    </style>
+    <button id="tab" type="button" aria-expanded="false" aria-label="Deutsch-Overlay"></button>
+    <div id="box" hidden>
+      <label>Deutsch<input type="checkbox" data-k="de"></label>
+      <label>Meter und Kilogramm<input type="checkbox" data-k="si"></label>
+      <label>Attribute als Kürzel (GES)<input type="checkbox" data-k="short"></label>
+      <label>Fußzeile ausblenden<input type="checkbox" data-k="clean"></label>
+    </div>`;
+    const tab = root.getElementById('tab');
+    const box = root.getElementById('box');
+    const place = () => {
+      tab.style.top = cfg.y + '%';
+      box.style.top = Math.min(cfg.y, 60) + '%';
+      tab.textContent = cfg.de ? 'DE' : 'EN';
+      if (WILD.place) WILD.place();
+    };
+    root.querySelectorAll('input').forEach(i => {
+      i.checked = cfg[i.dataset.k];
+      i.addEventListener('change', () => { cfg[i.dataset.k] = i.checked; save(); place(); rescan(); if (WILD.open) wildRender(); });
+    });
+    const open = v => { box.hidden = !v; tab.setAttribute('aria-expanded', String(v)); };
+    let start = null, moved = false;
+    tab.addEventListener('pointerdown', e => { start = e.clientY; moved = false; tab.setPointerCapture(e.pointerId); });
+    tab.addEventListener('pointermove', e => {
+      if (start === null || (!moved && Math.abs(e.clientY - start) < 8)) return;
+      moved = true;
+      cfg.y = Math.max(2, Math.min(90, (e.clientY - 22) / innerHeight * 100));
+      place();
+    });
+    const end = () => { if (moved) save(); start = null; };
+    tab.addEventListener('pointerup', end);
+    tab.addEventListener('pointercancel', end);
+    tab.addEventListener('click', () => { if (!moved) open(box.hidden); moved = false; });
+    document.addEventListener('pointerdown', e => { if (!e.composedPath().includes(host)) open(false); }, true);
+    place();
+    document.documentElement.appendChild(host);
+
+    const css = document.createElement('style');
+    css.textContent = 'html[data-ddb-de-clean] footer{display:none!important}';
+    document.head.appendChild(css);
+  }
+
+  // ---------- Tiergestalt: Berechnung (Regeln 2024, Spielerhandbuch S. 70f. und Zirkel des Mondes) ----------
+  const W = {
+    ABIL: ['strength', 'dexterity', 'constitution', 'intelligence', 'wisdom', 'charisma'],
+    ABIL_DE: ['STÄ', 'GES', 'KON', 'INT', 'WEI', 'CHA'],
+    ABIL_EN: ['STR', 'DEX', 'CON', 'INT', 'WIS', 'CHA'],
+    SKILLS_EN: { 2: 'Athletics', 3: 'Acrobatics', 4: 'Sleight of Hand', 5: 'Stealth', 6: 'Arcana', 7: 'History', 8: 'Investigation', 9: 'Nature',
+      10: 'Religion', 11: 'Animal Handling', 12: 'Insight', 13: 'Medicine', 14: 'Perception', 15: 'Survival', 16: 'Deception', 17: 'Intimidation',
+      18: 'Performance', 19: 'Persuasion' },
+    MOVE_EN: { 1: 'Walk', 2: 'Burrow', 3: 'Climb', 4: 'Fly', 5: 'Swim' },
+    SENSE_EN: { 1: 'Blindsight', 2: 'Darkvision', 3: 'Tremorsense', 4: 'Truesight' },
+    SIZE_EN: { 2: 'Tiny', 3: 'Small', 4: 'Medium', 5: 'Large', 6: 'Huge', 7: 'Gargantuan' },
+    SKILLS: { 2: ['Athletik', 0, 'athletics'], 3: ['Akrobatik', 1, 'acrobatics'], 4: ['Fingerfertigkeit', 1, 'sleight-of-hand'], 5: ['Heimlichkeit', 1, 'stealth'],
+      6: ['Arkane Kunde', 3, 'arcana'], 7: ['Geschichte', 3, 'history'], 8: ['Nachforschungen', 3, 'investigation'], 9: ['Naturkunde', 3, 'nature'],
+      10: ['Religion', 3, 'religion'], 11: ['Mit Tieren umgehen', 4, 'animal-handling'], 12: ['Motiv erkennen', 4, 'insight'], 13: ['Heilkunde', 4, 'medicine'],
+      14: ['Wahrnehmung', 4, 'perception'], 15: ['Überlebenskunst', 4, 'survival'], 16: ['Täuschen', 5, 'deception'], 17: ['Einschüchtern', 5, 'intimidation'],
+      18: ['Auftreten', 5, 'performance'], 19: ['Überzeugen', 5, 'persuasion'] },
+    MOVE: { 1: 'Gehen', 2: 'Graben', 3: 'Klettern', 4: 'Fliegen', 5: 'Schwimmen' },
+    SENSE: { 1: 'Blindsicht', 2: 'Dunkelsicht', 3: 'Erschütterungssinn', 4: 'Wahrsicht' },
+    SIZE: { 2: 'Winzig', 3: 'Klein', 4: 'Mittelgroß', 5: 'Groß', 6: 'Riesig', 7: 'Gigantisch' },
+    CR: { 1: '0', 2: '1/8', 3: '1/4', 4: '1/2' }, // ab Id 5: HG = Id - 4
+    crValue: id => (id <= 4 ? [0, 0, 0.125, 0.25, 0.5][id] : id - 4),
+    crText: id => (W.CR[id] || String(id - 4)),
+    mod: v => Math.floor((v - 10) / 2),
+    sign: n => (n >= 0 ? '+' : '−') + Math.abs(n)
+  };
+  // Sprache des Panels: folgt dem Schalter "Deutsch" (in der englischen Fassung immer Englisch)
+  const u = (de, en) => (cfg.de ? de : en);
+  W.abil = () => u(W.ABIL_DE, W.ABIL_EN);
+  W.move = id => u(W.MOVE[id], W.MOVE_EN[id]);
+  W.sense = id => u(W.SENSE[id], W.SENSE_EN[id]);
+  W.size = id => u(W.SIZE[id], W.SIZE_EN[id]);
+  W.skill = id => u(W.SKILLS[id][0], W.SKILLS_EN[id]);
+
+  // Alle Modifikatoren des Charakters, die gerade gelten (Gegenstände nur, wenn ausgerüstet und ggf. eingestimmt)
+  W.modifiers = function (d) {
+    const equipped = new Set((d.inventory || []).filter(i => i.equipped && (!i.definition.canAttune || i.isAttuned)).map(i => i.definition.id));
+    const out = [];
+    for (const [src, list] of Object.entries(d.modifiers || {})) {
+      for (const m of list || []) {
+        if (src === 'item' && !equipped.has(m.componentId)) continue;
+        out.push(m);
+      }
+    }
+    return out;
+  };
+
+  W.scores = function (d, mods) {
+    return W.ABIL.map((a, i) => {
+      const id = i + 1;
+      const over = (d.overrideStats || []).find(s => s.id === id);
+      if (over && over.value) return over.value;
+      const base = ((d.stats || []).find(s => s.id === id) || {}).value || 10;
+      const bonus = ((d.bonusStats || []).find(s => s.id === id) || {}).value || 0;
+      let v = base + bonus;
+      for (const m of mods) if (m.type === 'bonus' && m.subType === a + '-score') v += m.value || 0;
+      for (const m of mods) if (m.type === 'set' && m.subType === a + '-score') v = Math.max(v, m.value || 0);
+      return v;
+    });
+  };
+
+  W.druid = function (d) {
+    const mods = W.modifiers(d);
+    const scores = W.scores(d, mods);
+    const total = (d.classes || []).reduce((s, c) => s + c.level, 0);
+    const pb = 2 + Math.floor((total - 1) / 4);
+    const cls = (d.classes || []).find(c => /druid/i.test(c.definition.name));
+    const level = cls ? cls.level : 0;
+    const sub = cls && cls.subclassDefinition ? cls.subclassDefinition.name : '';
+    const is2024 = !!cls && (cls.definition.sources || []).some(s => s.sourceId >= 142); // 2024er Regelwerke
+    const has = (type, sub2) => mods.some(m => m.type === type && m.subType === sub2);
+    const saveProf = W.ABIL.map(a => has('proficiency', a + '-saving-throws'));
+    const skillMult = {};
+    for (const id of Object.keys(W.SKILLS)) {
+      const key = W.SKILLS[id][2];
+      skillMult[id] = has('expertise', key) ? 2 : has('proficiency', key) ? 1 : has('half-proficiency', key) ? 0.5 : 0;
+    }
+    const conMod = W.mod(scores[2]);
+    let maxHp = d.overrideHitPoints || ((d.baseHitPoints || 0) + (d.bonusHitPoints || 0) + conMod * total +
+      mods.filter(m => m.type === 'bonus' && m.subType === 'hit-points-per-level').reduce((s, m) => s + (m.value || 0), 0) * total);
+    const hp = Math.max(0, maxHp - (d.removedHitPoints || 0));
+    const action = Object.values(d.actions || {}).flat().find(a => a && /^wild shape$/i.test(a.name));
+    const uses = action && action.limitedUse ? { max: action.limitedUse.maxUses, used: action.limitedUse.numberUsed } : null;
+    const moon = /moon/i.test(sub);
+    // Grenzen für bekannte Gestalten
+    let maxCr = level >= 8 ? 1 : level >= 4 ? 0.5 : 0.25;
+    let fly = level >= 8;
+    let known = level >= 8 ? 8 : level >= 4 ? 6 : 4;
+    if (!is2024) { maxCr = level >= 8 ? 1 : level >= 4 ? 0.5 : 0.25; fly = level >= 8; known = null; }
+    if (moon) maxCr = is2024 ? Math.max(maxCr, Math.floor(level / 3)) : Math.max(level >= 6 ? Math.floor(level / 3) : 1, maxCr);
+    return { name: d.name, level, sub, moon, is2024, pb, scores, saveProf, skillMult, maxHp, hp, tempHp: d.temporaryHitPoints || 0,
+      uses, maxCr, fly, known, hours: Math.floor(level / 2) };
+  };
+
+  // Zauberplätze nach Zauberwirkerstufe (Mehrfachklassen: Voll-, Halb- und Drittelzauberwirker)
+  W.SLOTS = [[], [2], [3], [4, 2], [4, 3], [4, 3, 2], [4, 3, 3], [4, 3, 3, 1], [4, 3, 3, 2], [4, 3, 3, 3, 1], [4, 3, 3, 3, 2],
+    [4, 3, 3, 3, 2, 1], [4, 3, 3, 3, 2, 1], [4, 3, 3, 3, 2, 1, 1], [4, 3, 3, 3, 2, 1, 1], [4, 3, 3, 3, 2, 1, 1, 1], [4, 3, 3, 3, 2, 1, 1, 1],
+    [4, 3, 3, 3, 2, 1, 1, 1, 1], [4, 3, 3, 3, 3, 1, 1, 1, 1], [4, 3, 3, 3, 3, 2, 1, 1, 1], [4, 3, 3, 3, 3, 2, 2, 1, 1]];
+  W.slotsMax = function (d) {
+    let lvl = 0;
+    for (const c of d.classes || []) {
+      const n = c.definition.name.toLowerCase(), sub = ((c.subclassDefinition || {}).name || '').toLowerCase();
+      if (/bard|cleric|druid|sorcerer|wizard/.test(n)) lvl += c.level;
+      else if (/paladin|ranger|artificer/.test(n)) lvl += Math.ceil(c.level / 2);
+      else if (/eldritch knight|arcane trickster/.test(sub)) lvl += Math.floor(c.level / 3);
+    }
+    return W.SLOTS[Math.min(20, lvl)] || [];
+  };
+  // Zirkelzauber des Mondes (Regeln 2024) – Ersatz, falls D&D Beyond die Liste nicht liefert
+  W.MOON = [[3, 'Cure Wounds', 1], [3, 'Moonbeam', 2], [3, 'Starry Wisp', 0], [5, 'Conjure Animals', 3], [7, 'Fount of Moonlight', 4], [9, 'Mass Cure Wounds', 5]];
+
+  // Bild des Tieres aus D&D Beyond (avatarUrl), sonst ein passendes Symbol
+  W.EMOJI = [[/cat|lynx/, '🐈'], [/panther|leopard|jaguar/, '🐆'], [/tiger/, '🐅'], [/lion/, '🦁'], [/deer|elk|stag/, '🦌'], [/bear/, '🐻'],
+    [/wolf|jackal/, '🐺'], [/dog|mastiff|hound/, '🐕'], [/fox/, '🦊'], [/boar|pig/, '🐗'], [/horse|pony|mule/, '🐎'], [/camel/, '🐫'],
+    [/goat/, '🐐'], [/ape|baboon/, '🦍'], [/elephant/, '🐘'], [/mammoth/, '🦣'], [/rhino/, '🦏'], [/badger/, '🦡'], [/rat|mouse/, '🐀'],
+    [/bat/, '🦇'], [/owl/, '🦉'], [/eagle|hawk|vulture|falcon/, '🦅'], [/raven|crow/, '🐦‍⬛'], [/bird|parrot|blood hawk/, '🐦'],
+    [/spider/, '🕷️'], [/scorpion/, '🦂'], [/beetle|insect/, '🪲'], [/bee|wasp/, '🐝'], [/crab/, '🦀'], [/octopus|squid/, '🐙'],
+    [/shark/, '🦈'], [/whale|orca/, '🐋'], [/dolphin/, '🐬'], [/fish|piranha|eel/, '🐟'], [/frog|toad/, '🐸'], [/crocodile|alligator/, '🐊'],
+    [/snake|serpent|python|viper|constrictor/, '🐍'], [/lizard/, '🦎'], [/turtle|tortoise/, '🐢'], [/dinosaur|allosaurus|tyrannosaurus|triceratops|raptor/, '🦖']];
+  W.emoji = name => ((W.EMOJI.find(e => e[0].test(String(name).toLowerCase())) || [])[1] || '🐾');
+  W.pic = (b, cls) => {
+    const em = W.emoji(b.name);
+    const url = b.avatarUrl ? b.avatarUrl.replace(/width=\d+/, 'width=96').replace(/height=\d+/, 'height=96') : '';
+    return url && /^https:\/\/[a-z0-9.-]*dndbeyond\.com\//i.test(url)
+      ? `<img class="pic ${cls || ''}" src="${url.replace(/"/g, '&quot;')}" alt="" loading="lazy" data-emo="${em}">`
+      : `<span class="pic emo ${cls || ''}" aria-hidden="true">${em}</span>`;
+  };
+
+  // Barbar (Kampfrausch)
+  W.barb = function (d) {
+    const cls = (d.classes || []).find(c => /barbarian/i.test(c.definition.name));
+    if (!cls) return null;
+    const mods = W.modifiers(d);
+    const scores = W.scores(d, mods);
+    const total = (d.classes || []).reduce((a, c) => a + c.level, 0);
+    const pb = 2 + Math.floor((total - 1) / 4);
+    const level = cls.level;
+    const sub = cls.subclassDefinition ? cls.subclassDefinition.name : '';
+    const has = (type, st) => mods.some(m => m.type === type && m.subType === st);
+    const skillMult = {};
+    for (const id of Object.keys(W.SKILLS)) { const k = W.SKILLS[id][2]; skillMult[id] = has('expertise', k) ? 2 : has('proficiency', k) ? 1 : has('half-proficiency', k) ? 0.5 : 0; }
+    const action = Object.values(d.actions || {}).flat().find(a => a && /^rage\b/i.test(a.name) && a.limitedUse);
+    const uses = action ? { id: String(action.id), entityTypeId: String(action.entityTypeId), max: action.limitedUse.maxUses, used: action.limitedUse.numberUsed || 0 } : null;
+    const heavy = (d.inventory || []).some(i => i.equipped && i.definition && i.definition.armorTypeId === 3);
+    const caster = (d.classes || []).some(c => /bard|cleric|druid|sorcerer|wizard|warlock|paladin|ranger|artificer/i.test(c.definition.name));
+    const otherRes = [...new Set(mods.filter(m => m.type === 'resistance' && !/^(bludgeoning|piercing|slashing)$/.test(m.subType)).map(m => m.subType))];
+    const saveProf = W.ABIL.map(a => has('proficiency', a + '-saving-throws'));
+    // RK: Rüstung aus dem Inventar oder Ungerüstete Verteidigung (10 + GES + KON), dazu Schild und magische Boni
+    let ac = null;
+    const inv = (d.inventory || []).filter(i => i.equipped && i.definition);
+    const body = inv.find(i => [1, 2, 3].includes(i.definition.armorTypeId));
+    const shield = inv.find(i => i.definition.armorTypeId === 4);
+    const dexM = W.mod(scores[1]), conM = W.mod(scores[2]);
+    if (!body) ac = 10 + dexM + conM;
+    else if (body.definition.armorClass) ac = body.definition.armorClass + (body.definition.armorTypeId === 1 ? dexM : body.definition.armorTypeId === 2 ? Math.min(2, dexM) : 0);
+    if (ac !== null) {
+      if (shield) ac += shield.definition.armorClass || 2;
+      for (const i of inv) for (const m of i.definition.grantedModifiers || []) if (m.type === 'bonus' && m.subType === 'armor-class') ac += m.value || 0;
+    }
+    return { ac, name: d.name, level, sub, berserker: /berserker/i.test(sub), is2024: (cls.definition.sources || []).some(x => x.sourceId >= 142),
+      pb, scores, mods: scores.map(W.mod), skillMult, uses, heavy, caster, otherRes, saveProf,
+      rageDmg: level >= 16 ? 4 : level >= 9 ? 3 : 2 };
+  };
+  W.dice = s => String(s || '').replace(/(\d*)d(\d+)/g, (_, a, b) => a + u('W', 'd') + b);
+  W.DMG = { bludgeoning: ['Wucht', 'Bludgeoning'], piercing: ['Stich', 'Piercing'], slashing: ['Hieb', 'Slashing'] };
+  W.dmgType = t => { const k = String(t || '').toLowerCase(); return W.DMG[k] ? u(W.DMG[k][0], W.DMG[k][1]) : (t ? tr(t) : ''); };
+  W.barbAttacks = function (d, B) {
+    const out = [];
+    const owned = W.masteries(d);
+    for (const it of (d.inventory || []).filter(i => i.equipped && i.definition && i.definition.filterType === 'Weapon' && i.definition.damage)) {
+      const w = it.definition;
+      const props = (w.properties || []).map(p => p.name);
+      const thrown = props.includes('Thrown'), finesse = props.includes('Finesse'), ranged = w.attackType === 2;
+      let ab = 0;
+      if (ranged && !thrown) ab = 1; else if (finesse && B.mods[1] > B.mods[0]) ab = 1;
+      const magic = (w.grantedModifiers || []).filter(m => m.type === 'bonus' && m.subType === 'magic').reduce((a, m) => a + (m.value || 0), 0);
+      const atkBonus = (W.modifiers(d) || []).filter(m => m.type === 'bonus' && (m.subType === 'weapon-attacks' || m.subType === (ranged ? 'ranged-weapon-attacks' : 'melee-weapon-attacks'))).reduce((a, m) => a + (m.value || 0), 0);
+      const extra = (w.grantedModifiers || []).filter(m => m.type === 'damage' && m.dice && m.dice.diceString)
+        .map(m => ({ dice: W.dice(m.dice.diceString), type: tr(m.subType || ''), note: m.restriction || '' }));
+      out.push({ type: W.dmgType(w.damageType), name: w.name, hit: B.pb + B.mods[ab] + magic + atkBonus, dice: W.dice(w.damage.diceString), mod: B.mods[ab] + magic, str: ab === 0, extra,
+        reach: ranged ? (w.range + '/' + w.longRange) : null, ab, abMod: B.mods[ab], magic, mastery: W.weaponMastery(w, owned), light: props.includes('Light') });
+    }
+    out.push({ type: W.dmgType('Bludgeoning'), name: u('Waffenloser Schlag', 'Unarmed Strike'), hit: B.pb + B.mods[0], dice: '', mod: 1 + B.mods[0], str: true, extra: [] });
+    return out;
+  };
+
+  // Grundwerte für alle Klassen
+  W.basics = function (d) {
+    const mods = W.modifiers(d);
+    const scores = W.scores(d, mods);
+    const total = (d.classes || []).reduce((a, c) => a + c.level, 0);
+    return { pb: 2 + Math.floor((total - 1) / 4), scores, mods: scores.map(W.mod), all: mods };
+  };
+  // Waffenmeisterungen (Regeln 2024)
+  W.MASTERY = { cleave: ['Spalten', 'Cleave'], graze: ['Streifen', 'Graze'], nick: ['Einkerben', 'Nick'], push: ['Stoßen', 'Push'],
+    sap: ['Auslaugen', 'Sap'], slow: ['Verlangsamen', 'Slow'], topple: ['Umstoßen', 'Topple'], vex: ['Plagen', 'Vex'] };
+  W.mastName = k => u(W.MASTERY[k][0], W.MASTERY[k][1]);
+  W.masteries = d => (W.modifiers(d) || []).filter(m => m.type === 'weapon-mastery' && m.subType).map(m => m.subType);
+  W.slug = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  // Meisterung einer Waffe und ob der Charakter sie beherrscht
+  W.weaponMastery = function (w, owned) {
+    const slug = W.slug(String(w.type || w.name).replace(/\s*\(.*?\)\s*/g, ' '));
+    const prop = (w.properties || []).map(p => String(p.name).toLowerCase()).find(n => W.MASTERY[n]);
+    const mine = owned.find(m => Object.keys(W.MASTERY).some(k => m === k + '-' + slug || m.startsWith(k + '-' + slug + '-')));
+    const key = mine ? mine.split('-')[0] : prop;
+    return key && W.MASTERY[key] ? { key, has: !!mine } : null;
+  };
+
+  // Höchstzahl einer begrenzten Anwendung wie D&D Beyond (deriveMaxUses): Grundwert, Attributsmodifikator, Übungsbonus
+  W.maxUses = function (lu, mods, pb) {
+    const ADD = 1, MUL = 2;
+    let i = lu.maxUses || 0, a = 1, c = 0;
+    const hasStat = lu.statModifierUsesId !== undefined;
+    if (lu.statModifierUsesId) {
+      c = mods[lu.statModifierUsesId - 1] || 0;
+      if (lu.operator === MUL) { c *= i; a = i; i = 0; }
+      if (lu.useProficiencyBonus) {
+        if (lu.proficiencyBonusOperator === MUL) { if (lu.operator === ADD) c += i; c *= pb; a = i; i = 0; } else c += pb;
+      }
+    } else if (hasStat && lu.useProficiencyBonus) {
+      if (lu.proficiencyBonusOperator === MUL) { c = i * pb; a = i; i = 0; } else c += pb;
+    } else if (lu.useProficiencyBonus) c += pb;
+    return Math.max(a, i + c);
+  };
+  W.resources = function (d) {
+    const B = W.basics(d);
+    const out = [];
+    const seen = new Set();
+    for (const [grp, list] of Object.entries(d.actions || {})) for (const a of list || []) {
+      if (!a || !a.limitedUse || seen.has(a.id)) continue;
+      const max = W.maxUses(a.limitedUse, B.mods, B.pb);
+      if (!max) continue;
+      seen.add(a.id);
+      out.push({ id: String(a.id), entityTypeId: String(a.entityTypeId), name: a.name, grp, max, used: Math.min(max, a.limitedUse.numberUsed || 0),
+        reset: a.limitedUse.resetType, oneOnShort: /^(rage\b|wild shape$)/i.test(a.name) });
+    }
+    return out;
+  };
+
+  W.PACT = [[0, 0], [1, 1], [2, 1], [2, 2], [2, 2], [2, 3], [2, 3], [2, 4], [2, 4], [2, 5], [2, 5], [3, 5], [3, 5], [3, 5], [3, 5], [3, 5], [3, 5], [4, 5], [4, 5], [4, 5], [4, 5]];
+  W.pact = function (d) {
+    const c = (d.classes || []).find(x => /warlock/i.test(x.definition.name));
+    if (!c) return null;
+    const [n, lvl] = W.PACT[Math.min(20, c.level)];
+    return n ? { n, lvl, used: (((d.pactMagic || [])[lvl - 1]) || {}).used || 0 } : null;
+  };
+
+  W.forms = function (d) {
+    return (d.creatures || []).filter(c => c.groupId === 13 || c.groupId === 1).map(c => c.definition);
+  };
+  W.companions = function (d) {
+    return (d.creatures || []).filter(c => c.groupId !== 13 && c.groupId !== 1);
+  };
+
+  // Zusammengeführter Wertekasten: Tier + Druide
+  W.merge = function (dr, b) {
+    const bs = W.ABIL.map((a, i) => ((b.stats || []).find(s => s.statId === i + 1) || {}).value || 10);
+    const scores = [bs[0], bs[1], bs[2], dr.scores[3], dr.scores[4], dr.scores[5]];
+    const mods = scores.map(W.mod);
+    const wis = mods[4];
+    const bPb = b.challengeRatingId >= 9 ? 2 + Math.floor((W.crValue(b.challengeRatingId) - 1) / 4) : 2;
+    const saves = W.ABIL.map((a, i) => {
+      let mine = mods[i] + (dr.saveProf[i] ? dr.pb : 0);
+      if (dr.is2024 && dr.moon && dr.level >= 6 && i === 2) mine += wis; // Erhöhte Zähigkeit
+      const st = (b.savingThrows || []).find(s => s.statId === i + 1);
+      const beast = st ? W.mod(bs[i]) + bPb + (st.bonusModifier || 0) : mods[i];
+      return Math.max(mine, beast);
+    });
+    const skills = Object.keys(W.SKILLS).map(id => {
+      const [name, ab] = W.SKILLS[id];
+      const mine = mods[ab] + Math.floor(dr.skillMult[id] * dr.pb);
+      const bsk = (b.skills || []).find(s => s.skillId === +id);
+      const beast = bsk ? (bsk.value || 0) + (bsk.additionalBonus || 0) : -99;
+      return { id: +id, name: W.skill(id), val: Math.max(mine, beast), prof: dr.skillMult[id] > 0 || !!bsk, beast: beast > mine };
+    });
+    let ac = b.armorClass;
+    let acNote = '';
+    if (dr.is2024 && dr.moon && dr.level >= 3 && 13 + wis > ac) { ac = 13 + wis; acNote = u('13 + WEI (Zirkel des Mondes)', '13 + WIS (Circle of the Moon)'); }
+    const tmp = dr.is2024 ? (dr.moon && dr.level >= 3 ? 3 * dr.level : dr.level) : 0;
+    const perc = skills.find(s => s.id === 14).val;
+    const allowed = [];
+    if (W.crValue(b.challengeRatingId) > dr.maxCr) allowed.push(u('HG über ', 'CR above ') + (dr.maxCr < 1 ? ['1/4', '1/2'][dr.maxCr === 0.5 ? 1 : 0] : dr.maxCr));
+    if (!dr.fly && (b.movements || []).some(m => m.movementId === 4 && m.speed > 0)) allowed.push(u('Fliegen erst ab Stufe 8', 'Fly speed only from level 8'));
+    // Hausregel: Angriffsbonus = dein Übungsbonus + STÄ- oder GES-Mod des Tieres (der höhere);
+    // ist der Angriffsbonus des Tieres höher, gilt dieser.
+    const best = mods[0] >= mods[1] ? 0 : 1;
+    const attack = { value: dr.pb + mods[best], text: u('ÜB ', 'PB ') + dr.pb + ' + ' + W.abil()[best] + ' ' + W.sign(mods[best]) };
+    return { scores, mods, saves, skills, ac, acNote, tmp, attack, passive: 10 + perc, problems: allowed,
+      hp2014: dr.is2024 ? null : b.averageHitPoints };
+  };
+
+  // ---------- Schutz: Prüfung der Daten von D&D Beyond ----------
+  // Die Schnittstelle ist inoffiziell. Fehlen Felder, auf die das Kit baut, sind angezeigte Werte womöglich falsch.
+  // fatal: Grundwerte fehlen -> Speichern wird gesperrt; warn: einzelne Bereiche betroffen.
+  W.check = function (d) {
+    const fatal = [], warn = [];
+    const num = v => typeof v === 'number' && isFinite(v);
+    const numN = v => v === null || v === undefined || num(v);
+    if (!d || typeof d !== 'object') return { fatal: ['data'], warn };
+    if (!Array.isArray(d.classes) || !d.classes.length || !d.classes.every(c => c && num(c.level) && c.definition && typeof c.definition.name === 'string')) fatal.push('classes');
+    if (!Array.isArray(d.stats) || d.stats.length < 6 || !d.stats.every(x => x && num(x.id) && numN(x.value))) fatal.push('stats');
+    if (!num(d.baseHitPoints) || !numN(d.removedHitPoints) || !numN(d.temporaryHitPoints)) fatal.push('hitPoints');
+    if (!d.actions || typeof d.actions !== 'object') fatal.push('actions');
+    if (!d.modifiers || typeof d.modifiers !== 'object') fatal.push('modifiers');
+    if (!fatal.includes('actions')) {
+      const lu = Object.values(d.actions).flat().filter(a => a && a.limitedUse);
+      if (lu.some(a => !numN(a.limitedUse.maxUses) || !numN(a.limitedUse.numberUsed) || a.id === undefined || a.entityTypeId === undefined)) warn.push('limitedUse');
+    }
+    if (d.spellSlots !== undefined && (!Array.isArray(d.spellSlots) || !d.spellSlots.every(x => x && num(x.level) && numN(x.used)))) warn.push('spellSlots');
+    if (d.creatures !== undefined && (!Array.isArray(d.creatures) || !d.creatures.every(c => c && c.id !== undefined && c.definition))) warn.push('creatures');
+    if (d.inventory !== undefined && (!Array.isArray(d.inventory) || !d.inventory.every(i => i && i.definition))) warn.push('inventory');
+    return { fatal, warn };
+  };
+  W.CHECKNAME = {
+    data: ['Charakterdaten', 'character data'], classes: ['Klassen und Stufen', 'classes and levels'], stats: ['Attributswerte', 'ability scores'],
+    hitPoints: ['Trefferpunkte', 'hit points'], actions: ['Aktionen', 'actions'], modifiers: ['Merkmale und Boni', 'features and bonuses'],
+    limitedUse: ['begrenzte Anwendungen', 'limited uses'], spellSlots: ['Zauberplätze', 'spell slots'], creatures: ['Begleiter und Tiergestalten', 'companions and wild shapes'],
+    inventory: ['Ausrüstung und Waffen', 'equipment and weapons']
+  };
+
+  // ---------- Tiergestalt: Panel ----------
+  const WILD = { data: null, loaded: 0, host: null, root: null, open: false, timer: 0, view: null, lock: null, check: null };
+  const charId = () => (/\/characters\/(\d+)/.exec(location.pathname) || [])[1];
+  const wkey = () => 'ddbDeWild:' + charId();
+  function wstate() { try { return JSON.parse(localStorage.getItem(wkey()) || '{}'); } catch (e) { return {}; } }
+  function wsave(s) { try { localStorage.setItem(wkey(), JSON.stringify(s)); } catch (e) { /* egal */ } }
+
+  const LOCKKEY = 'ddbDeWildLock';
+  const LOCKMS = 24 * 3600 * 1000; // Sperre gilt für alle Tabs, höchstens 24 Stunden
+  function lockGet() {
+    try { const l = JSON.parse(localStorage.getItem(LOCKKEY) || 'null'); return l && Date.now() - l.at < LOCKMS ? l : null; } catch (e) { return null; }
+  }
+  function lockSet(why) {
+    WILD.lock = { why, at: Date.now() };
+    WILD.keepLocal = true;
+    try { localStorage.setItem(LOCKKEY, JSON.stringify(WILD.lock)); } catch (e) { /* egal */ }
+  }
+  function lockClear() { WILD.lock = null; try { localStorage.removeItem(LOCKKEY); } catch (e) { /* egal */ } }
+  // Fehler, nach denen sich die Schnittstelle offenbar geändert hat (nicht: Anmeldung, Serverausfall, Netz)
+  class ApiChanged extends Error {}
+
+  async function ddbToken() {
+    try {
+      const r = await fetch('https://auth-service.dndbeyond.com/v1/cobalt-token', { method: 'POST', credentials: 'include' });
+      if (r.ok) return (await r.json()).token;
+    } catch (e) { /* nicht angemeldet: öffentliche Charaktere gehen trotzdem */ }
+    return null;
+  }
+
+  async function wildLoad(force) {
+    const id = charId();
+    if (!id) return null;
+    if (!force && WILD.data && Date.now() - WILD.loaded < 60000) return WILD.data;
+    const token = await ddbToken();
+    const r = await fetch('https://character-service.dndbeyond.com/character/v5/character/' + id, token ? { headers: { Authorization: 'Bearer ' + token } } : {});
+    if (!r.ok) throw new Error(u('D&D Beyond antwortet mit ', 'D&D Beyond answered ') + r.status);
+    let j = null;
+    try { j = await r.json(); } catch (e) { /* keine JSON-Antwort */ }
+    WILD.data = j && j.data;
+    WILD.loaded = Date.now();
+    WILD.check = W.check(WILD.data);
+    if (WILD.check.fatal.length) {
+      if (!WILD.lock) lockSet(u('Die Charakterdaten von D&amp;D Beyond sehen anders aus als erwartet', 'The character data from D&amp;D Beyond looks different than expected') + ' (' + WILD.check.fatal.map(k => u(...W.CHECKNAME[k])).join(', ') + ')');
+      if (WILD.check.fatal.includes('data')) throw new Error(u('keine Charakterdaten in der Antwort', 'no character data in the answer'));
+    }
+    await moonSpellsLoad(WILD.data, token);
+    return WILD.data;
+  }
+
+  // Zauber, die ein Druide des Mondzirkels (2024) in Tiergestalt wirken darf
+  async function moonSpellsLoad(d, token) {
+    const cls = (d.classes || []).find(c => /druid/i.test(c.definition.name));
+    const sub = cls && cls.subclassDefinition;
+    if (!sub || !/moon/i.test(sub.name || '') || !(cls.definition.sources || []).some(x => x.sourceId >= 142)) { WILD.spells = null; return; }
+    const key = sub.id + ':' + cls.level;
+    if (WILD.spellsKey === key && WILD.spells) return;
+    WILD.spellsKey = key;
+    WILD.spells = W.MOON.filter(m => cls.level >= m[0]).sort((a, b) => a[2] - b[2]).map(m => ({ fallback: true, definition: { name: m[1], level: m[2] } }));
+    try {
+      const r = await fetch('https://character-service.dndbeyond.com/character/v5/game-data/always-prepared-spells?classId=' + sub.id + '&classLevel=' + cls.level,
+        token ? { headers: { Authorization: 'Bearer ' + token } } : {});
+      const j = r.ok ? await r.json() : null;
+      if (j && Array.isArray(j.data) && j.data.length && j.data[0].definition) WILD.spells = j.data.slice().sort((a, b) => a.definition.level - b.definition.level || a.definition.name.localeCompare(b.definition.name));
+    } catch (e) { /* dann eben nur die Namen */ }
+  }
+
+  // ---------- Tiergestalt: zurück zu D&D Beyond schreiben (inoffizielle Schnittstelle, nur mit Schalter) ----------
+  async function ddbPut(path, body) {
+    const token = await ddbToken();
+    if (!token) throw new Error(u('nicht angemeldet', 'not signed in'));
+    const r = await fetch('https://character-service.dndbeyond.com/character/v5/' + path, {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({ characterId: +charId() }, body))
+    });
+    let j = null;
+    try { j = await r.json(); } catch (e) { /* keine JSON-Antwort */ }
+    if ([400, 404, 405, 410, 415, 422].includes(r.status)) throw new ApiChanged(path + ': HTTP ' + r.status + (j && j.message ? ' – ' + j.message : ''));
+    if (r.status === 401 || r.status === 403) throw new Error(u('Anmeldung bei D&amp;D Beyond abgelaufen, bitte Seite neu laden', 'D&amp;D Beyond sign-in expired, please reload the page'));
+    if (!r.ok || (j && j.success === false)) throw new Error((j && j.message) || ('HTTP ' + r.status));
+    return j;
+  }
+  const wsAction = d => Object.values(d.actions || {}).flat().find(a => a && /^wild shape$/i.test(a.name) && a.limitedUse);
+  const wsCreature = (d, defId) => (d.creatures || []).find(c => (c.groupId === 13 || c.groupId === 1) && c.definition && c.definition.id === defId);
+
+  // ch: { used, temp, damage, active, inactive } – nur gesetzte Felder werden geschrieben.
+  // Liest vorher frisch, damit nichts überschrieben wird, was inzwischen auf D&D Beyond geändert wurde.
+  async function wildSync(ch) {
+    if (!cfg.sync) return;
+    if (!WILD.lock) WILD.lock = lockGet();
+    if (WILD.lock) {
+      WILD.keepLocal = true;
+      toast({ cls: 'warn', text: u('Speichern auf D&amp;D Beyond ist gesperrt. Die Änderung bleibt im Panel.', 'Saving to D&amp;D Beyond is locked. The change stays in the panel.') });
+      wildRender(); return;
+    }
+    WILD.busy = true;
+    const expect = []; // [Bezeichnung, d => Wert, Sollwert]
+    const n0 = v => v || 0;
+    const actBy = (d, id) => Object.values(d.actions || {}).flat().find(a => a && String(a.id) === String(id) && a.limitedUse);
+    const lim = (label, id, v) => expect.push([label, d => { const a = actBy(d, id); return a ? n0(a.limitedUse.numberUsed) : undefined; }, v]);
+    WILD.msg = { cls: 'muted', text: u('Speichere auf D&amp;D Beyond …', 'Saving to D&amp;D Beyond …') };
+    toast(WILD.msg);
+    wildRender();
+    const done = [];
+    try {
+      const d = await wildLoad(true);
+      if (ch.used !== undefined || ch.usedAdd) {
+        const a = wsAction(d);
+        if (!a) throw new Error(u('Aktion „Wild Shape“ nicht gefunden', 'Wild Shape action not found'));
+        const v = Math.max(0, Math.min(a.limitedUse.maxUses, ch.usedAdd ? (a.limitedUse.numberUsed || 0) + ch.usedAdd : ch.used));
+        const st = wstate(); st.used = v; wsave(st);
+        await ddbPut('action/limited-use', { id: String(a.id), entityTypeId: String(a.entityTypeId), uses: v });
+        lim('Wild Shape', a.id, v);
+        done.push(u('Anwendungen ', 'uses ') + v + '/' + a.limitedUse.maxUses);
+      }
+      if (ch.temp !== undefined || ch.tempMin || ch.damage || ch.heal || ch.fullHp) {
+        const removed0 = d.removedHitPoints || 0;
+        const maxHp = W.druid(d).maxHp;
+        let temp = ch.temp !== undefined ? Math.max(0, ch.temp) : (d.temporaryHitPoints || 0);
+        if (ch.tempMin) { temp = Math.max(d.temporaryHitPoints || 0, ch.tempMin); const st = wstate(); st.temp = temp; wsave(st); }
+        const removed = ch.fullHp ? 0 : Math.max(0, Math.min(maxHp, removed0 + (ch.damage || 0) - (ch.heal || 0))); // Heilung wirkt nie auf temporäre TP
+        await ddbPut('life/hp/damage-taken', { removedHitPoints: removed, temporaryHitPoints: temp });
+        expect.push([u('TP', 'HP'), d => n0(d.removedHitPoints), removed], [u('temp. TP', 'temp HP'), d => n0(d.temporaryHitPoints), temp]);
+        if (!ch.heal || ch.temp !== undefined) done.push(u('temp. TP ', 'temp HP ') + temp);
+        if (ch.damage || ch.heal || ch.fullHp) done.push(u('TP ', 'HP ') + Math.max(0, maxHp - removed) + '/' + maxHp);
+      }
+      for (const l of ch.limited || []) {
+        await ddbPut('action/limited-use', { id: String(l.id), entityTypeId: String(l.entityTypeId), uses: l.used });
+        lim(l.name, l.id, l.used);
+        done.push(tr(l.name) + ' ' + (l.max - l.used) + '/' + l.max);
+      }
+      if (ch.rage) {
+        const a = Object.values(d.actions || {}).flat().find(x => x && /^rage\b/i.test(x.name) && x.limitedUse);
+        if (!a) throw new Error(u('Aktion „Rage“ nicht gefunden', 'Rage action not found'));
+        await ddbPut('action/limited-use', { id: String(a.id), entityTypeId: String(a.entityTypeId), uses: ch.rage.used });
+        lim('Rage', a.id, ch.rage.used);
+        done.push(u('Kampfrausch ', 'Rage ') + ch.rage.used + '/' + a.limitedUse.maxUses);
+      }
+      if (ch.creatureHp) {
+        await ddbPut('creature/hp', { id: ch.creatureHp.id, removedHitPoints: ch.creatureHp.removed, temporaryHitPoints: ch.creatureHp.temp });
+        const cid = ch.creatureHp.id;
+        expect.push([u('Begleiter-TP', 'companion HP'), d => { const c = (d.creatures || []).find(x => x.id === cid); return c ? n0(c.removedHitPoints) : undefined; }, n0(ch.creatureHp.removed)]);
+        done.push(u('Begleiter-TP', 'companion HP'));
+      }
+      for (const sl of ch.slots || []) {
+        const used = Math.max(0, sl.add !== undefined ? (((d.spellSlots || [])[sl.level - 1] || {}).used || 0) + sl.add : sl.used);
+        await ddbPut('spell/slots', { ['level' + sl.level]: used });
+        const lv = sl.level;
+        expect.push([u('Zauberplätze ' + lv + '. Grad', 'spell slots level ' + lv), d => { const x = (d.spellSlots || [])[lv - 1]; return x ? n0(x.used) : undefined; }, used]);
+        done.push(u('Zauberplätze ', 'spell slots ') + u(sl.level + '. Grad', 'level ' + sl.level) + ': ' + used + ' ' + u('verbraucht', 'used'));
+      }
+      for (const c of (d.creatures || []).filter(c => c.groupId === 13 || c.groupId === 1)) {
+        const want = ch.active !== undefined ? c.definition.id === ch.active : (ch.inactive ? false : null);
+        if (want === null || !!c.isActive === want) continue;
+        await ddbPut('creature/status', { id: c.id, isActive: want });
+        const cid = c.id;
+        expect.push([u('aktive Gestalt', 'active form'), d => { const x = (d.creatures || []).find(y => y.id === cid); return x ? !!x.isActive : undefined; }, want]);
+        if (want) done.push(u('Gestalt aktiv', 'form active'));
+      }
+      if (ch.inactive && !done.length) done.push(u('Gestalt beendet', 'form ended'));
+      const after = await wildLoad(true);
+      // Nachprüfen: Hat D&D Beyond die Werte wirklich übernommen?
+      const wrong = expect.filter(([, get, want]) => get(after) !== want).map(([label]) => tr(label));
+      if (wrong.length) throw new ApiChanged(u('D&amp;D Beyond hat die Änderung nicht übernommen', 'D&amp;D Beyond did not apply the change') + ': ' + wrong.join(', '));
+      WILD.keepLocal = false;
+      WILD.msg = { cls: 'ok', text: u('Auf D&amp;D Beyond gespeichert', 'Saved to D&amp;D Beyond') + (done.length ? ': ' + done.join(', ') : '') + ' ✓' };
+      toast(WILD.msg);
+    } catch (err) {
+      WILD.keepLocal = true;
+      if (err instanceof ApiChanged) lockSet(esc(err.message));
+      WILD.msg = { cls: 'warn', text: u('Speichern auf D&amp;D Beyond fehlgeschlagen', 'Saving to D&amp;D Beyond failed') + ' (' + esc(err.message || err) + ')' +
+        (done.length ? '. ' + u('Schon gespeichert', 'Already saved') + ': ' + done.join(', ') : '') + '. ' + u('Die Werte im Panel bleiben erhalten.', 'The values in the panel are kept.') };
+      toast(WILD.msg);
+    }
+    WILD.busy = false;
+    wildRender();
+  }
+
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const tr = s => (cfg.de ? (lookup(s) || convert(s)) : s);
+  const ft = n => (cfg.si ? fmt(n * 0.3) + ' m' : n + ' ft.');
+
+  // HTML aus D&D Beyond (Wertekasten-Texte) bereinigen und übersetzen
+  function houseAttack(html, atk) {
+    const fix = (pre, num) => {
+      const beast = parseInt(num.replace('−', '-'), 10);
+      if (atk.value <= beast) return pre + num + '<small class="hr"> (' + u('Tier', 'beast') + ')</small>';
+      return pre + '<b class="hr" title="' + atk.text + '">+' + atk.value + '</b><small class="hr"> (' + u('Tier ', 'beast ') + W.sign(beast) + ')</small>';
+    };
+    return html
+      .replace(/(Attack Roll:(?:\s|&nbsp;|<\/?[a-z]+[^>]*>)*)([+−-]\d+)/gi, (_, pre, num) => fix(pre, num))
+      .replace(/(^|[^\w])([+−-]\d+)(\s+to hit)/gi, (_, pre, num, post) => fix(pre, num) + post);
+  }
+
+  function richText(html, atk) {
+    if (atk) html = houseAttack(html || '', atk);
+    const doc = new DOMParser().parseFromString('<div>' + (html || '') + '</div>', 'text/html');
+    const box = doc.body.firstChild;
+    box.querySelectorAll('script,style,iframe,object,embed,link,meta').forEach(e => e.remove());
+    // Platzhalter aus selbst erstellten Kreaturen ("Enter the description ...") weglassen, Links als reinen Text zeigen
+    box.querySelectorAll('p,li').forEach(e => { if (/Enter the description/i.test(e.textContent)) e.remove(); });
+    box.querySelectorAll('a').forEach(a => a.replaceWith(...a.childNodes));
+    box.querySelectorAll('*').forEach(e => {
+      for (const a of [...e.attributes]) if (/^on/i.test(a.name) || (a.name === 'href' && /^\s*javascript:/i.test(a.value))) e.removeAttribute(a.name);
+    });
+    const w = doc.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+    const list = [];
+    while (w.nextNode()) list.push(w.currentNode);
+    for (const n of list) if (/[A-Za-z]/.test(n.nodeValue)) n.nodeValue = convert(n.nodeValue);
+    return box.innerHTML;
+  }
+
+  // Bausteine des Wertekastens; die Vorschau setzt sie untereinander, die Kampfansicht verteilt sie auf Reiter
+  function sheetParts(dr, b, active) {
+    const m = W.merge(dr, b);
+    const name = tr(b.name);
+    const moves = (b.movements || []).filter(x => x.speed).map(x => (x.movementId === 1 ? '' : W.move(x.movementId) + ' ') + ft(x.speed)).join(', ');
+    const senses = (b.senses || []).map(x => W.sense(x.senseId) + ' ' + (cfg.si ? metric(/\d/.test(x.notes) ? x.notes.replace(/^(\d+)$/, '$1 ft.') : x.notes) : x.notes)).join(', ');
+    const abil = W.abil().map((a, i) => `<div class="ab${i < 3 ? ' beast' : ''}"><b>${a}</b><span>${m.scores[i]}</span><i>${W.sign(m.mods[i])}</i><small>${u('RW', 'Save')} ${W.sign(m.saves[i])}</small></div>`).join('');
+    const skills = m.skills.filter(s => s.prof).map(s => `${s.name} ${W.sign(s.val)}${s.beast ? '<sup title="' + u('Wert des Tieres', 'beast value') + '">' + u('T', 'B') + '</sup>' : ''}`).join(', ');
+    const saves = W.abil().map((a, i) => `<span><b>${a}</b> ${W.sign(m.saves[i])}</span>`).join('');
+    const notes = [];
+    if (dr.is2024) notes.push(u('<b>Kein Zauberwirken</b>', '<b>No spellcasting</b>') + (dr.moon && dr.level >= 3 ? (active ? u(' (außer Zirkelzauber des Mondes, siehe „Zauber“)', ' (except Circle of the Moon spells, see Spells)') : u(' (außer Zirkelzauber des Mondes)', ' (except Circle of the Moon spells)')) : '') + u('. Konzentration bleibt bestehen.', '. Concentration is not broken.'));
+    if (cfg.house) notes.push(`<b>${u('Hausregel Angriffsbonus', 'House rule attack bonus')}:</b> ${W.sign(m.attack.value)} (${m.attack.text}). ${u('Ist der Angriffsbonus des Tieres höher, gilt dieser.', 'If the beast\'s attack bonus is higher, it is used instead.')}`);
+    if (dr.is2024 && dr.moon && dr.level >= 6) notes.push(u('<b>Strahlen des Mondes:</b> Jeder Angriff kann gleißenden Schaden statt seiner normalen Schadensart bewirken.', '<b>Lunar Radiance:</b> Each attack in Wild Shape can deal Radiant damage instead of its normal damage type.'));
+    if (dr.is2024 && dr.moon && dr.level >= 14) notes.push(u('<b>Verbessertes Strahlen des Mondes:</b> Einmal pro Zug +2W10 gleißender Schaden bei einem Treffer.', '<b>Improved Lunar Radiance:</b> Once per turn, +2d10 Radiant damage on a hit.'));
+    const atk = cfg.house ? m.attack : null;
+    const block = (t, h) => (h && h.replace(/<[^>]+>/g, '').trim() ? `<h4>${t}</h4><div class="rt">${richText(h, atk)}</div>` : '');
+    return {
+      m, name,
+      sub: `<div class="sub">${W.size(b.sizeId) || ''} · ${u('HG', 'CR')} ${W.crText(b.challengeRatingId)}${m.problems.length ? ' · <em class="warn">' + m.problems.join(', ') + '</em>' : ''}</div>`,
+      kv: `<div class="kv">
+        <div><b>${u('RK', 'AC')}</b><span>${m.ac}</span>${m.acNote ? '<small>' + m.acNote + '</small>' : '<small>' + u('Tier', 'beast') + '</small>'}</div>
+        ${active ? `<div><b>${u('Geschw.', 'Speed')}</b><span class="sm">${esc(moves)}</span><small>&nbsp;</small></div>` : `<div><b>${dr.is2024 ? u('Temp. TP', 'Temp HP') : u('TP', 'HP')}</b><span>${dr.is2024 ? m.tmp : m.hp2014}</span><small>${dr.is2024 ? u('beim Verwandeln', 'on transforming') : u('Tiergestalt', 'beast form')}</small></div>`}
+        <div><b>${u('Pass. Wahrn.', 'Passive Perc.')}</b><span>${m.passive}</span><small>&nbsp;</small></div>
+      </div>`,
+      speed: `<p><b>${u('Bewegungsrate', 'Speed')}</b> ${esc(moves)}</p>`,
+      saves: `<div class="saves"><small>${u('Rettungswürfe', 'Saving throws')}</small>${saves}</div>`,
+      abil: `<div class="abil">${abil}</div>
+      <p class="hint">${u('STÄ, GES und KON vom Tier, INT, WEI und CHA von dir. Rettungswürfe und Fertigkeiten jeweils mit dem besseren Wert.', 'STR, DEX and CON from the beast, INT, WIS and CHA from you. Saving throws and skills use whichever bonus is higher.')}</p>`,
+      skills: skills ? `<p><b>${u('Fertigkeiten', 'Skills')}</b> ${skills}</p>` : '',
+      senses: senses ? `<p><b>${u('Sinne', 'Senses')}</b> ${esc(senses)}</p>` : '',
+      traits: block(u('Merkmale', 'Traits'), b.specialTraitsDescription),
+      actions: block(u('Aktionen', 'Actions'), b.actionsDescription) + block(u('Bonusaktionen', 'Bonus Actions'), b.bonusActionsDescription) + block(u('Reaktionen', 'Reactions'), b.reactionsDescription),
+      notes: notes.length ? '<h4>' + u('In Tiergestalt', 'While in Wild Shape') + '</h4><ul>' + notes.map(n => '<li>' + n + '</li>').join('') + '</ul>' : '',
+      go: active ? '' : `<button class="go" data-go="${b.id}">${u('In ' + esc(name) + ' verwandeln', 'Wild Shape into ' + esc(name))}</button>`
+    };
+  }
+
+  function wildSheet(dr, b, active) {
+    const P = sheetParts(dr, b, active);
+    return `<div class="sheet">${P.sub}${P.kv}${P.speed}${P.abil}${P.skills}${P.senses}${P.traits}${P.actions}${P.notes}${P.go}</div>`;
+  }
+
+  function slotUsed(d, st, l) {
+    if (cfg.sync && !WILD.busy && !WILD.keepLocal) return ((d.spellSlots || [])[l - 1] || {}).used || 0;
+    const loc = st.slots || {};
+    return loc[l] !== undefined ? loc[l] : (((d.spellSlots || [])[l - 1] || {}).used || 0);
+  }
+  const ACT = { 1: ['1 Aktion', '1 Action'], 3: ['1 Bonusaktion', '1 Bonus Action'], 4: ['1 Reaktion', '1 Reaction'], 6: ['Minute', 'minute'], 7: ['Stunde', 'hour'] };
+  function spellMeta(def) {
+    const a = def.activation || {}, r = def.range || {}, du = def.duration || {};
+    const act = ACT[a.activationType] ? (a.activationType >= 6 ? a.activationTime + ' ' + u(ACT[a.activationType][0] + (a.activationTime > 1 ? 'n' : ''), ACT[a.activationType][1] + (a.activationTime > 1 ? 's' : '')) : u(ACT[a.activationType][0], ACT[a.activationType][1])) : '';
+    let rng = r.origin === 'Touch' ? u('Berührung', 'Touch') : r.origin === 'Self' ? u('Selbst', 'Self') : r.rangeValue ? ft(r.rangeValue) : (r.origin || '');
+    if (r.aoeType && r.aoeValue) rng += ' (' + tr(r.aoeType) + (/sphere|cylinder|emanation/i.test(r.aoeType) ? u(', Radius ', ', radius ') : ' ') + ft(r.aoeValue) + ')';
+    const unit = { Minute: ['Min.', 'minute'], Hour: ['Std.', 'hour'], Round: ['Runde', 'round'], Day: ['Tag', 'day'] }[du.durationUnit];
+    let dur = du.durationType === 'Instantaneous' ? u('Unmittelbar', 'Instantaneous') : unit ? du.durationInterval + ' ' + u(unit[0], unit[1] + (du.durationInterval > 1 ? 's' : '')) : tr(du.durationType || '');
+    if (def.concentration) dur = u('Konzentration, bis zu ', 'Concentration, up to ') + dur;
+    const comp = (def.components || []).map(c => u(['', 'V', 'G', 'M'][c], ['', 'V', 'S', 'M'][c])).join(', ') + (def.componentsDescription ? ' (' + esc(tr(def.componentsDescription)) + ')' : '');
+    return [act, rng, dur, comp].filter(Boolean);
+  }
+
+  function wildSpells(d, dr, st) {
+    const list = WILD.spells;
+    if (!list || !list.length || !dr.is2024 || !dr.moon || dr.level < 3) return '';
+    const wis = W.mod(dr.scores[4]);
+    const dc = 8 + dr.pb + wis, atk = dr.pb + wis;
+    const max = W.slotsMax(d);
+    const slotRow = max.map((n, i) => {
+      const l = i + 1, used = Math.min(n, slotUsed(d, st, l));
+      const pips = Array.from({ length: n }, (_, k) => {
+        const on = k < n - used;
+        return `<button class="pip slotpip${on ? ' on' : ''}" ${on ? `data-cast="${l}"` : `data-slotback="${l}"`} aria-label="${on ? u('Zauberplatz verbrauchen', 'Spend slot') : u('Zauberplatz zurück', 'Regain slot')}"><i></i></button>`;
+      }).join('');
+      return `<div class="slot"><small>${u(l + '. Grad', 'Level ' + l)}</small><span>${pips}</span></div>`;
+    }).join('');
+    let h = `<h3>${u('Zauber in Tiergestalt', 'Spells in Wild Shape')} <small>${u('SG', 'DC')} ${dc} · ${u('Angriff', 'Attack')} ${W.sign(atk)}</small></h3>
+      <p class="hint">${u('Zirkelzauber des Mondes darfst du auch in Tiergestalt wirken. Konzentration endet nicht durch die Verwandlung. Punkte antippen: Zauberplatz verbrauchen oder zurückgeben.', 'You can cast your Circle of the Moon spells while in Wild Shape. Transforming does not break Concentration. Tap a dot to spend or regain a spell slot.')}</p>
+      ${max.length ? `<div class="slots">${slotRow}</div>` : ''}`;
+    for (const sp of list) {
+      const def = sp.definition, id = 's' + (def.id || def.name);
+      const open = WILD.spView === id;
+      const lv = def.level ? u(def.level + '. Grad', 'Level ' + def.level) : u('Zaubertrick', 'Cantrip');
+      const hit = def.requiresSavingThrow && def.saveDcAbilityId ? u('SG ', 'DC ') + dc + ' ' + W.abil()[def.saveDcAbilityId - 1] : def.requiresAttackRoll ? u('Angriff ', 'Attack ') + W.sign(atk) : '';
+      let cast = '';
+      if (open && def.level && !sp.fallback) {
+        const btns = max.map((n, i) => i + 1).filter(l => l >= def.level).map(l => {
+          const left = max[l - 1] - Math.min(max[l - 1], slotUsed(d, st, l));
+          return `<button data-cast="${l}" data-spid="${esc(id)}" ${left ? '' : 'disabled'}>${u('Wirken mit ' + l + '. Grad', 'Cast at level ' + l)} <small>(${left})</small></button>`;
+        }).join('');
+        cast = btns ? `<div class="row small">${btns}</div>` : `<p class="warn">${u('Kein passender Zauberplatz.', 'No suitable spell slot.')}</p>`;
+      }
+      h += `<div class="card spell"><button class="cardhead" data-sp="${esc(id)}" aria-expanded="${open}"><b>${esc(tr(def.name))}</b><span>${lv}${hit ? ' · ' + hit : ''}${def.concentration ? u(' · K', ' · C') : ''}</span></button>
+        ${open ? `<div class="sheet">${sp.fallback ? `<p class="muted">${u('Details konnten nicht von D&amp;D Beyond geladen werden.', 'Details could not be loaded from D&amp;D Beyond.')}</p>` : `<p class="meta">${spellMeta(def).join(' · ')}</p><div class="rt">${richText(def.description || '')}</div>`}${cast}</div>` : ''}</div>`;
+    }
+    return h;
+  }
+
+  // Konzentration: aktiver Zauber, nach Schaden der Konzentrationswurf (SG 10 oder halber Schaden, höchstens 30)
+  function concBox(st, dr, P) {
+    const con = P ? P.m.saves[2] : W.mod(dr.scores[2]) + (dr.saveProf[2] ? dr.pb : 0);
+    const chk = st.concCheck;
+    return `<div class="conc${chk ? ' check' : ''}"><div class="concrow"><span>◎ ${u('Konzentration', 'Concentration')}: <b>${esc(tr(st.conc))}</b></span><button class="mini" data-concend>${u('Beenden', 'End')}</button></div>
+      ${chk ? `<div class="concchk"><span>${u('Konzentrationswurf', 'Concentration save')}: <b>${u('KON', 'CON')} ${W.sign(con)}</b> ${u('gegen SG', 'vs DC')} <b>${chk}</b></span>
+        <div class="row"><button data-conc="ok">${u('Gehalten', 'Kept')}</button><button data-conc="lost">${u('Verloren', 'Lost')}</button></div></div>` : ''}</div>`;
+  }
+
+  function remaining(st, dr) {
+    if (!st.start) return '';
+    const left = st.start + dr.hours * 3600000 - Date.now();
+    if (left <= 0) return u('Zeit abgelaufen', 'time is up');
+    const all = Math.ceil(left / 60000), h = Math.floor(all / 60), min = all % 60;
+    return u('noch ', '') + [h ? h + u(' Std.', ' h') : '', min ? min + u(' Min.', ' min') : ''].filter(Boolean).join(' ') + u('', ' left');
+  }
+
+  // Menüs, die es für diesen Charakter gibt
+  function wildModes(d) {
+    if (!d) return [];
+    const comp = W.companions(d);
+    const m = [];
+    if (W.forms(d).length || W.druid(d).level) m.push(['wild', '🐾', u('Gestalt', 'Shape')]);
+    if (comp.length) m.push(['comp', W.emoji(comp[0].definition.name) === '🐾' ? '🐶' : W.emoji(comp[0].definition.name), u('Begleiter', 'Companion')]);
+    if (W.barb(d)) m.push(['rage', '🔥', u('Rausch', 'Rage')]);
+    if (W.masteries(d).length) m.push(['atk', '⚔️', u('Angriffe', 'Attacks')]);
+    if (W.resources(d).length || W.slotsMax(d).length || W.pact(d)) m.push(['res', '🎒', u('Ressourcen', 'Resources')]);
+    return m;
+  }
+
+  function wildLabels() {
+    const root = WILD.root;
+    const t = u('Tiergestalt', 'Wild Shape');
+    const tc = u('Begleiter', 'Companions');
+    const tr2 = u('Kampfrausch', 'Rage');
+    const ta = u('Angriffe', 'Attacks');
+    const tres = u('Ressourcen', 'Resources');
+    root.getElementById('ttl').textContent = WILD.mode === 'comp' ? tc : WILD.mode === 'rage' ? tr2 : WILD.mode === 'atk' ? ta : WILD.mode === 'res' ? tres : t;
+    const at = root.getElementById('atab');
+    at.setAttribute('aria-label', ta + ' / ' + u('Waffenmeisterung', 'Weapon Mastery')); at.title = at.getAttribute('aria-label');
+    const rt = root.getElementById('rtab');
+    rt.setAttribute('aria-label', tr2); rt.title = tr2;
+    const ct = root.getElementById('ctab');
+    ct.setAttribute('aria-label', tc); ct.title = tc;
+    if (WILD.data) {
+      const comp = W.companions(WILD.data);
+      ct.hidden = !comp.length;
+      if (comp.length) ct.textContent = W.emoji(comp[0].definition.name) === '🐾' ? '🐶' : W.emoji(comp[0].definition.name);
+      // nur noch ein Knopf am Rand; die Menüs wählt man oben im Panel
+      const modes = wildModes(WILD.data);
+      ct.hidden = true; rt.hidden = true; at.hidden = true;
+      const wt = root.getElementById('wtab');
+      wt.hidden = !modes.length;
+      if (!WILD.mode || !modes.some(m => m[0] === WILD.mode)) WILD.mode = (modes[0] || ['wild'])[0];
+      const cur = modes.find(m => m[0] === WILD.mode);
+      if (cur) wt.textContent = cur[1];
+      const rs = wstate().rage || {};
+      wt.classList.toggle('warn', !!(rs.on && rs.reck));
+      wt.classList.toggle('lit', !!rs.on);
+      const mb = root.getElementById('modes');
+      mb.hidden = modes.length < 2;
+      mb.innerHTML = modes.map(([k, ic, l]) => `<button role="tab" data-mode="${k}" class="md-${k}" aria-selected="${WILD.mode === k}"><i>${ic}</i><span>${l}</span></button>`).join('');
+      if (WILD.place) WILD.place();
+    }
+    root.getElementById('wtab').setAttribute('aria-label', t);
+    root.getElementById('panel').setAttribute('aria-label', t);
+    root.getElementById('close').setAttribute('aria-label', u('Schließen', 'Close'));
+    root.getElementById('askno').textContent = u('Abbrechen', 'Cancel');
+    root.getElementById('gear').setAttribute('aria-label', u('Einstellungen', 'Settings'));
+    const rb = root.getElementById('restbtn');
+    rb.setAttribute('aria-label', u('Rasten', 'Rest')); rb.title = u('Kurze oder lange Rast', 'Short or long rest');
+    rb.hidden = WILD.mode === 'comp' || WILD.mode === 'atk';
+    root.getElementById('panel').classList.toggle('resmode', WILD.mode === 'res'); rb.setAttribute('aria-expanded', String(!!WILD.restOpen));
+    const dot = root.getElementById('syncdot');
+    dot.hidden = !cfg.sync && !WILD.lock;
+    dot.textContent = WILD.lock ? '🔒' : '⇅'; dot.classList.toggle('locked', !!WILD.lock);
+    dot.title = WILD.lock ? u('Speichern auf D&D Beyond ist gesperrt', 'Saving to D&D Beyond is locked') : u('Synchronisierung mit D&D Beyond ist an', 'Sync with D&D Beyond is on');
+    const g = root.getElementById('guard');
+    const C = WILD.check || { fatal: [], warn: [] };
+    let gh = '';
+    if (WILD.lock) gh += `<div class="guard lock"><b>🔒 ${u('Speichern auf D&amp;D Beyond gesperrt', 'Saving to D&amp;D Beyond locked')}</b><p>${WILD.lock.why}.</p><p>${u('D&amp;D Beyond hat vermutlich etwas an seiner Schnittstelle geändert. Damit keine falschen Werte in den Charakter geschrieben werden, speichert das Kit nur noch im Panel, bis du es wieder freigibst (spätestens nach 24 Stunden). Bitte prüfe die Werte auf dem Bogen und melde das Problem.', 'D&amp;D Beyond has probably changed something in its interface. So that no wrong values are written to the character, the kit only saves in the panel until you unlock it (after 24 hours at the latest). Please check the values on the sheet and report the problem.')}</p><button type="button" data-unlock>${u('Trotzdem wieder freigeben', 'Unlock anyway')}</button></div>`;
+    if (C.warn.length && !C.fatal.length) gh += `<div class="guard"><b>⚠ ${u('Daten teilweise unerwartet', 'Some data unexpected')}</b><p>${u('Diese Bereiche sehen anders aus als erwartet, die Werte dort können falsch sein', 'These areas look different than expected, values there may be wrong')}: ${C.warn.map(k => u(...W.CHECKNAME[k])).join(', ')}.</p></div>`;
+    g.innerHTML = gh; g.hidden = !gh;
+    // Darstellung: hell, dunkel oder automatisch (dunkler Modus von D&D Beyond oder des Geräts)
+    const dark = cfg.theme === 'dark' || (cfg.theme !== 'light' && ((window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) ||
+      !!document.querySelector('[class*="--dark-mode"],[class*="dark-mode--"]')));
+    WILD.host.classList.toggle('dark', dark);
+  }
+
+  // TP eines Begleiters: mit Synchronisierung von D&D Beyond, sonst im Panel gemerkt
+  function compHp(c, st) {
+    const max = c.definition.averageHitPoints || 0;
+    const loc = (st.comp || {})[c.id];
+    const useLoc = loc && !(cfg.sync && !WILD.busy && !WILD.keepLocal);
+    const removed = useLoc ? loc.removed : (c.removedHitPoints || 0);
+    const temp = useLoc ? loc.temp : (c.temporaryHitPoints || 0);
+    return { max, removed, temp, hp: Math.max(0, max - removed) };
+  }
+
+  function compRender(d, st) {
+    const comp = W.companions(d);
+    if (!comp.length) return '<p class="muted">' + u('Keine Begleiter.', 'No companions.') + '</p>';
+    let h = '';
+    for (const c of comp) {
+      const b = c.definition;
+      const H = compHp(c, st);
+      const open = comp.length === 1 || WILD.cview === c.id;
+      const scale = Math.max(H.max, H.hp + H.temp) || 1;
+      const low = H.hp <= H.max / 4 ? ' low' : H.hp <= H.max / 2 ? ' mid' : '';
+      const moves = (b.movements || []).filter(x => x.speed).map(x => (x.movementId === 1 ? '' : W.move(x.movementId) + ' ') + ft(x.speed)).join(', ');
+      const senses = (b.senses || []).map(x => W.sense(x.senseId) + ' ' + (cfg.si ? metric(/\d/.test(x.notes) ? x.notes.replace(/^(\d+)$/, '$1 ft.') : x.notes) : x.notes)).join(', ');
+      const sc = W.ABIL.map((a, i) => ((b.stats || []).find(x => x.statId === i + 1) || {}).value || 10);
+      const abil = W.abil().map((a, i) => `<div class="ab"><b>${a}</b><span>${sc[i]}</span><i>${W.sign(W.mod(sc[i]))}</i></div>`).join('');
+      const block = (t, x) => (x && x.replace(/<[^>]+>/g, '').replace(/Enter the description[^<]*/gi, '').trim() ? `<h4>${t}</h4><div class="rt">${richText(x)}</div>` : '');
+      const name = esc(tr(c.name || b.name));
+      h += `<div class="comp card">
+        <button class="cardhead pichead" data-cv="${c.id}" aria-expanded="${open}">${W.pic(b, 'big')}<span class="ct"><b>${name}</b><span>${[W.size(b.sizeId), b.challengeRatingId ? u('HG ', 'CR ') + W.crText(b.challengeRatingId) : ''].filter(Boolean).join(' · ')}</span></span></button>
+        <div class="sheet">
+          <div class="hpbar" role="img" aria-label="${H.hp} / ${H.max} ${u('TP', 'HP')}"><i class="hp${low}" style="width:${(H.hp / scale * 100).toFixed(1)}%"></i><i class="tp" style="width:${(H.temp / scale * 100).toFixed(1)}%"></i></div>
+          <div class="hpnums"><span><b>${H.hp}</b> / ${H.max} ${u('TP', 'HP')}${H.hp === 0 ? ' · <em class="warn" style="display:inline">' + u('kampfunfähig', 'down') + '</em>' : ''}</span>
+            <span class="tpctl"><button class="mini" data-ct="-1" data-cid="${c.id}">−</button><b>${H.temp}</b> ${u('temp. TP', 'temp HP')}<button class="mini" data-ct="1" data-cid="${c.id}">+</button></span></div>
+          <div class="row dmgrow"><input id="cdmg-${c.id}" type="number" inputmode="numeric" min="0" placeholder="0"><button data-cdmg="${c.id}">${u('Schaden', 'Damage')}</button><button class="heal" data-cheal="${c.id}">${u('Heilung', 'Healing')}</button></div>
+          <div class="row quick">${[1, 5, 10].map(n => `<button data-cq="${n}" data-cid="${c.id}">+${n}</button>`).join('')}<button data-cq="0" data-cid="${c.id}">C</button></div>
+          ${H.removed || H.temp ? `<button class="mini full" data-cfull="${c.id}">${u('Volle TP', 'Full HP')}</button>` : ''}
+          <div class="kv"><div><b>${u('RK', 'AC')}</b><span>${b.armorClass}</span><small>&nbsp;</small></div>
+            <div><b>${u('Geschw.', 'Speed')}</b><span class="sm">${esc(moves)}</span><small>&nbsp;</small></div>
+            <div><b>${u('Pass. Wahrn.', 'Passive Perc.')}</b><span>${b.passivePerception || 10 + W.mod(sc[4])}</span><small>&nbsp;</small></div></div>
+          ${open ? `<div class="abil">${abil}</div>
+            ${senses ? `<p><b>${u('Sinne', 'Senses')}</b> ${esc(senses)}</p>` : ''}
+            ${block(u('Merkmale', 'Traits'), b.specialTraitsDescription)}${block(u('Aktionen', 'Actions'), b.actionsDescription)}${block(u('Bonusaktionen', 'Bonus Actions'), b.bonusActionsDescription)}${block(u('Reaktionen', 'Reactions'), b.reactionsDescription)}` : ''}
+        </div></div>`;
+    }
+    return h;
+  }
+
+  // Rast-Auswahl unter dem ⛺ in der Titelleiste
+  function restHtml() {
+    if (!WILD.restOpen || WILD.mode === 'comp') return '';
+    return `<div class="restpop" role="menu"><button role="menuitem" data-rest="short"><i>🪵</i><span>${u('Kurze Rast', 'Short Rest')}<small>${u('1 Stunde', '1 hour')}</small></span></button>
+      <button role="menuitem" data-rest="long"><i>🌙</i><span>${u('Lange Rast', 'Long Rest')}<small>${u('8 Stunden', '8 hours')}</small></span></button></div>`;
+  }
+
+  function settingsHtml() {
+    return WILD.settings ? `<div class="settings"><h3>${u('Einstellungen', 'Settings')}</h3>
+        ${WILD.mode === 'rage' ? '' : `<label class="sw"><input type="checkbox" data-house ${cfg.house ? 'checked' : ''}> ${u('Hausregel: Angriffsbonus mit deinem Übungsbonus', 'House rule: attack bonus uses your Proficiency Bonus')}</label>`}
+        <label class="sw"><input type="checkbox" data-sync ${cfg.sync ? 'checked' : ''}> ${u('Mit D&amp;D Beyond synchronisieren (Anwendungen, TP, Zauberplätze, aktive Gestalt, Begleiter, Kampfrausch)', 'Sync with D&amp;D Beyond (uses, HP, spell slots, active form, companions, Rage)')}</label>
+        ${WILD_ONLY ? `<label class="sw"><input type="checkbox" data-si ${cfg.si ? 'checked' : ''}> Metric units (m, kg)</label>` : ''}
+        <div class="seg" role="radiogroup" aria-label="${u('Darstellung', 'Theme')}"><small>${u('Darstellung', 'Theme')}</small>${[['auto', u('Automatisch', 'Auto')], ['light', u('Hell', 'Light')], ['dark', u('Dunkel', 'Dark')]].map(([k, l]) => `<button role="radio" data-theme="${k}" aria-checked="${(cfg.theme || 'auto') === k}">${l}</button>`).join('')}</div>
+        <button class="done" data-settings>${u('Fertig', 'Done')}</button></div>` : '';
+  }
+
+  // Effekt einer Meisterung mit ausgerechneten Werten
+  function masteryText(a, B, rage) {
+    const k = a.mastery.key;
+    const t = a.type ? ' ' + esc(a.type) : '';
+    const c = (a.magic || 0) + Math.min(0, a.abMod) + (rage || 0); // Attributsmodifikator nur, wenn negativ
+    const dmgNoMod = a.dice + (c ? (c > 0 ? '+' : '−') + Math.abs(c) : '');
+    return {
+      topple: u('Treffer: KON-Rettungswurf ', 'Hit: CON save ') + `<b>${u('SG', 'DC')} ${8 + a.abMod + B.pb}</b>` + u(', sonst liegt das Ziel.', ', or the target falls Prone.'),
+      cleave: u('Treffer: weiterer Nahkampfangriff gegen eine 2. Kreatur im Abstand bis ', 'Hit: another melee attack against a 2nd creature within ') + ft(5) + u(' zur ersten; Schaden ', ' of the first; damage ') + `<b>${dmgNoMod || a.dice}${t}</b>` + u(' (ohne Attributsmodifikator). 1× pro Zug.', ' (no ability modifier). Once per turn.'),
+      nick: u('Zusatzangriff der Eigenschaft Leicht als Teil der Angriffsaktion statt als Bonusaktion. 1× pro Zug.', 'Make the Light extra attack as part of the Attack action instead of a Bonus Action. Once per turn.'),
+      vex: u('Treffer mit Schaden: Vorteil beim nächsten Angriff gegen dieses Ziel bis zum Ende deines nächsten Zuges.', 'Hit and damage: Advantage on your next attack against that target before the end of your next turn.'),
+      sap: u('Treffer: Das Ziel ist bei seinem nächsten Angriffswurf vor deinem nächsten Zug im Nachteil.', 'Hit: the target has Disadvantage on its next attack roll before your next turn.'),
+      graze: u('Verfehlt: trotzdem ', 'Miss: still deal ') + `<b>${Math.max(0, a.abMod)}${t}</b>` + u(' Schaden.', ' damage.'),
+      push: u('Treffer: Ziel bis ', 'Hit: push the target up to ') + ft(10) + u(' wegstoßen (höchstens Groß).', ' away (Large or smaller).'),
+      slow: u('Treffer mit Schaden: Bewegungsrate des Ziels −', 'Hit and damage: target\'s Speed −') + ft(10) + u(' bis zu deinem nächsten Zug.', ' until your next turn.')
+    }[k];
+  }
+
+  function atkRender(d, st) {
+    const B = W.basics(d);
+    const owned = W.masteries(d);
+    const BB = W.barb(d);
+    const rageOn = !!(BB && (st.rage || {}).on);
+    const M = st.mast || {};
+    const atks = W.barbAttacks(d, B);
+    const names = [...new Set(owned.map(m => m.split('-')[0]).filter(k => W.MASTERY[k]))];
+    const cls = (d.classes || []).map(c => tr(c.definition.name) + ' ' + c.level).join(' / ');
+    let h = `<div class="head"><div><b>${esc(d.name)}</b><small>${esc(cls)}</small></div></div>
+      ${settingsHtml()}
+      <div class="mastbar"><span>${u('Zug', 'Turn')} ${M.turn || 1}</span><button data-m="next">${u('Nächster Zug', 'Next turn')} ↻</button></div>`;
+    // aktive Erinnerungen
+    const rem = [];
+    if (M.vex) rem.push(`<span class="mrem vex">${W.mastName('vex')}: ${u('Vorteil gegen das Ziel', 'Advantage vs. target')} ${M.vex === 2 ? u('(bis Ende nächster Zug)', '(until end of next turn)') : u('(noch in diesem Zug)', '(this turn only)')} <button class="mini" data-m="vexoff">✕</button></span>`);
+    if (M.sap) rem.push(`<span class="mrem sap">${W.mastName('sap')}: ${u('Ziel im Nachteil bis zu deinem nächsten Zug', 'target has Disadvantage until your next turn')} <button class="mini" data-m="sapoff">✕</button></span>`);
+    if (M.cleave) rem.push(`<span class="mrem used">${W.mastName('cleave')} ${u('in diesem Zug verwendet', 'used this turn')}</span>`);
+    if (M.nick) rem.push(`<span class="mrem used">${W.mastName('nick')} ${u('in diesem Zug verwendet', 'used this turn')}</span>`);
+    if (rem.length) h += `<div class="mrems">${rem.join('')}</div>`;
+    if (rageOn) h += `<p class="hint">🔥 ${u('Kampfrausch aktiv: Stärke-Angriffe mit +', 'Raging: Strength attacks include +')}${BB.rageDmg} ${u('Schaden (orange).', 'damage (orange).')}</p>`;
+    h += '<div class="atks">';
+    for (const a of atks) {
+      const rage = rageOn && a.str ? BB.rageDmg : 0;
+      const m = a.mod + rage;
+      const dmg = a.dice ? a.dice + (m ? (m > 0 ? '+' : '−') + Math.abs(m) : '') : String(Math.max(1, m));
+      let mast = '';
+      if (a.mastery && a.mastery.has) {
+        const k = a.mastery.key;
+        const once = k === 'cleave' || k === 'nick';
+        const used = once && M[k];
+        const act = k === 'vex' || k === 'sap' || once;
+        mast = `<div class="mast m-${k}${used ? ' used' : ''}"><div class="mhead"><b>⚔ ${W.mastName(k)}</b>${act ? `<button class="mini" data-m="${k}" ${used ? 'disabled' : ''}>${used ? u('verwendet', 'used') : k === 'vex' || k === 'sap' ? u('Getroffen', 'Hit') : u('Verwenden', 'Use')}</button>` : ''}</div><span>${masteryText(a, B, rage)}</span></div>`;
+      } else if (a.mastery) {
+        mast = `<div class="mast none"><span>${u('Meisterung', 'Mastery')} ${W.mastName(a.mastery.key)}: ${u('nicht gewählt', 'not chosen')}</span></div>`;
+      }
+      h += `<div class="atk"><b>${esc(tr(a.name))}</b><span class="hit">${W.sign(a.hit)}</span><span class="dmg${rage ? ' raged' : ''}">${dmg}${a.type ? ` <span class="dt">${esc(a.type)}</span>` : ''}</span>
+        ${a.extra.length ? `<span class="ex">${a.extra.map(x => `<small title="${esc(x.note)}">+${x.dice} ${esc(x.type)}${x.note ? '*' : ''}</small>`).join(' ')}</span>` : ''}${mast}</div>`;
+    }
+    h += '</div>';
+    h += `<p class="hint">${names.length ? u('Deine Meisterungen: ', 'Your masteries: ') + names.map(W.mastName).join(', ') + '. ' : ''}${u('Nach einer langen Rast darfst du die Waffenarten für deine Meisterungen neu wählen (auf D&amp;D Beyond).', 'After a Long Rest you can change the weapon kinds for your masteries (on D&amp;D Beyond).')}</p>`;
+    return h;
+  }
+
+  function resUsed(r, st) {
+    const loc = (st.res || {})[r.id];
+    return (cfg.sync && !WILD.busy && !WILD.keepLocal) || loc === undefined ? r.used : loc;
+  }
+  function resRender(d, st) {
+    const list = W.resources(d);
+    const slots = W.slotsMax(d);
+    const cls = (d.classes || []).map(c => tr(c.definition.name) + ' ' + c.level).join(' / ');
+    let h = `<div class="head"><div><b>${esc(d.name)}</b><small>${esc(cls)}</small></div></div>${restHtml()}${settingsHtml()}
+      ${WILD.msg && WILD.msg.cls === 'warn' ? `<p class="warn">${WILD.msg.text}</p>` : ''}`;
+    const groups = [[1, u('Kurze Rast', 'Short Rest'), '🪵'], [2, u('Lange Rast', 'Long Rest'), '🌙'], [0, u('Sonstige', 'Other'), '•']];
+    for (const [rt, title, icon] of groups) {
+      const items = list.filter(r => (rt === 0 ? ![1, 2].includes(r.reset) : r.reset === rt));
+      if (!items.length) continue;
+      h += `<h3>${icon} ${title}</h3><div class="reslist">`;
+      for (const r of items) {
+        const used = resUsed(r, st), left = r.max - used;
+        let ctl;
+        if (r.max <= 10) {
+          ctl = `<span class="respips">${Array.from({ length: r.max }, (_, i) => {
+            const on = i < left;
+            return `<button class="pip respip${on ? ' on' : ''}" data-res="${r.id}" data-rd="${on ? 1 : -1}" aria-label="${on ? u('verbrauchen', 'spend') : u('zurück', 'regain')}"><i></i></button>`;
+          }).join('')}</span>`;
+        } else {
+          ctl = `<span class="rescnt"><button class="mini" data-res="${r.id}" data-rd="1" aria-label="−1">−</button><b>${left}</b><small>/ ${r.max}</small><button class="mini" data-res="${r.id}" data-rd="-1" aria-label="+1">+</button></span>`;
+        }
+        h += `<div class="res${left ? '' : ' empty'}"><span class="rn">${esc(tr(r.name))}${r.oneOnShort ? `<small>${u('Kurze Rast: +1', 'Short Rest: +1')}</small>` : ''}</span>${ctl}</div>`;
+      }
+      h += '</div>';
+    }
+    if (slots.length) {
+      h += `<h3>✨ ${u('Zauberplätze', 'Spell Slots')}</h3><div class="slots">` + slots.map((n, i) => {
+        const l = i + 1, used = Math.min(n, slotUsed(d, st, l));
+        return `<div class="slot"><small>${u(l + '. Grad', 'Level ' + l)}</small><span>${Array.from({ length: n }, (_, k) => {
+          const on = k < n - used;
+          return `<button class="pip slotpip${on ? ' on' : ''}" ${on ? `data-cast="${l}"` : `data-slotback="${l}"`} aria-label="${on ? u('Zauberplatz verbrauchen', 'Spend slot') : u('Zauberplatz zurück', 'Regain slot')}"><i></i></button>`;
+        }).join('')}</span></div>`;
+      }).join('') + '</div>';
+    }
+    const P = W.pact(d);
+    if (P) {
+      const used = Math.min(P.n, st.pactUsed !== undefined ? st.pactUsed : P.used);
+      h += `<h3>🔮 ${u('Paktmagie', 'Pact Magic')} <small>${u(P.lvl + '. Grad', 'level ' + P.lvl)} · ${u('Kurze Rast', 'Short Rest')}</small></h3><div class="slots"><div class="slot"><span>${Array.from({ length: P.n }, (_, k) => {
+        const on = k < P.n - used;
+        return `<button class="pip slotpip pactpip${on ? ' on' : ''}" data-pact="${on ? 1 : -1}" aria-label="${on ? u('Platz verbrauchen', 'Spend slot') : u('Platz zurück', 'Regain slot')}"><i></i></button>`;
+      }).join('')}</span></div></div><p class="hint">${u('Paktmagie wird nur im Panel gezählt, noch nicht mit D&amp;D Beyond synchronisiert.', 'Pact Magic is tracked in the panel only, not yet synced with D&amp;D Beyond.')}</p>`;
+    }
+    if (!list.length && !slots.length && !P) h += '<p class="muted">' + u('Keine begrenzten Anwendungen gefunden.', 'No limited uses found.') + '</p>';
+    h += `<p class="hint">${u('Punkte antippen: verbrauchen oder zurückgeben. Rasten über ⛺ oben.', 'Tap dots to spend or regain. Rests via ⛺ above.')}</p>
+      <div class="row small restrow"><button data-u="sync">${u('Von D&amp;D Beyond laden', 'Reload from D&amp;D Beyond')}</button></div>`;
+    return h;
+  }
+
+  function rageRender(d, st) {
+    const B = W.barb(d);
+    if (!B) return '<p class="muted">' + u('Kein Barbar.', 'Not a barbarian.') + '</p>';
+    const R = st.rage || {};
+    const max = B.uses ? B.uses.max : 0;
+    const used = B.uses ? ((cfg.sync && !WILD.busy && !WILD.keepLocal) || st.rused === undefined ? B.uses.used : st.rused) : 0;
+    const pips = Array.from({ length: max }, (_, i) => {
+      const on = i < max - used;
+      return `<button class="pip rpip${on ? ' on' : ''}" data-rpip="${on ? 'use' : 'back'}" aria-label="${on ? u('Anwendung verbrauchen', 'Spend a use') : u('Anwendung zurück', 'Regain a use')}"><i></i></button>`;
+    }).join('');
+    const on = !!R.on;
+    const frenzy = B.berserker && B.level >= 3;
+    const sv = B.mods[0] + (B.saveProf[0] ? B.pb : 0);
+    const W6 = B.rageDmg + u('W6', 'd6');
+    const sub = B.sub ? tr(B.sub) : '';
+    let h = (on && R.reck ? `<div class="reckbar">⚠ ${u('Rücksichtslos: Gegner im Vorteil bis zu deinem nächsten Zug', 'Reckless: enemies have Advantage until your next turn')}</div>` : '') +
+      `<div class="head"><div><b>${esc(d.name)}</b><small>${u('Barbar', 'Barbarian')} ${B.level}${sub ? ' · ' + esc(sub) : ''}</small></div>
+      <div class="uses"><span>${pips}</span></div></div>
+      ${restHtml()}${settingsHtml()}
+      ${WILD.msg && WILD.msg.cls === 'warn' ? `<p class="warn">${WILD.msg.text}</p>` : ''}
+      ${B.heavy ? `<p class="warn">${u('Du trägst schwere Rüstung: Kampfrausch ist nicht möglich.', 'You are wearing heavy armor: you cannot Rage.')}</p>` : ''}`;
+    // Status
+    if (!on) {
+      h += `<button class="ragego" data-r="start" ${B.heavy ? 'disabled' : ''}>🔥 ${u('Kampfrausch starten', 'Enter Rage')} <small>${u('Bonusaktion', 'Bonus Action')}</small></button>`;
+    } else {
+      const round = R.round || 1;
+      h += `<div class="ragebox"><div class="rtop"><b>🔥 ${u('Runde ', 'Round ')}${round}</b><small>${u('verlängern: Angriff · Rettungswurf erzwingen · Bonusaktion', 'extend: attack · force a save · Bonus Action')}</small></div>
+        <div class="dur"><i style="width:${(Math.max(0, 100 - round)).toFixed(1)}%"></i></div>
+        <div class="row"><button class="ragenext" data-r="next">✓ ${u('Verlängert · nächster Zug', 'Extended · next turn')}</button><button data-r="end">${u('Beenden', 'End')}</button></div>
+        ${B.level >= 2 ? `<button class="reck${R.reck ? ' on' : ''}" data-r="reck" aria-pressed="${!!R.reck}">${R.reck
+          ? `⚔ ${u('Rücksichtslos', 'Reckless')} ✓ <span class="reckwarn">⚠ ${u('Gegner im Vorteil', 'enemies have Advantage')}${B.ac ? ` · ${u('RK', 'AC')} ${B.ac}` : ''}</span>`
+          : `⚔ ${u('Rücksichtsloser Angriff in diesem Zug', 'Reckless Attack this turn')}`}</button>` : ''}</div>`;
+    }
+    // Effekte als kurze Merkzettel, Einzelheiten aufklappbar
+    const chips = [
+      ['🛡', u('Hieb · Stich · Wucht', 'Slash · Pierce · Bludg.')],
+      ['⚔', '+' + B.rageDmg + ' ' + u('Schaden', 'damage')],
+      ['💪', u('Vorteil STÄ', 'Adv. STR') + ' (' + u('RW', 'save') + ' ' + W.sign(sv) + ')'],
+      ['🚫', u('Keine Zauber/Konz.', 'No spells/conc.')]
+    ];
+    h += `<div class="chips${on ? '' : ' off'}">${chips.map(c => `<span><i>${c[0]}</i>${c[1]}</span>`).join('')}<button class="chipmore" data-r="rules" aria-expanded="${!!WILD.rageRules}">${WILD.rageRules ? u('weniger', 'less') : u('Regeln', 'rules')}</button></div>`;
+    if (WILD.rageRules) {
+      const li = [];
+      li.push(`<b>${u('Resistenz', 'Resistance')}:</b> ${u('Hieb, Stich, Wucht', 'Slashing, Piercing, Bludgeoning')}${B.otherRes.length ? ` <span class="muted">(${u('immer', 'always')}: ${B.otherRes.map(x => esc(tr(x))).join(', ')})</span>` : ''}`);
+      li.push(`<b>${u('Kampfrausch-Schaden', 'Rage Damage')}:</b> +${B.rageDmg} ${u('bei Angriffen mit Stärke (Waffe oder waffenlos)', 'on Strength attacks (weapon or unarmed)')}`);
+      li.push(`<b>${u('Stärkevorteil', 'Strength Advantage')}:</b> ${u('Vorteil bei Stärkewürfen und Stärkerettungswürfen', 'Advantage on Strength checks and saving throws')}`);
+      li.push(`<b>${u('Keine Zauber, keine Konzentration', 'No spells, no Concentration')}</b>${B.caster ? ' – ' + u('auch für Zauber aus anderen Klassen; laufende Konzentration endet.', 'also spells from other classes; ongoing Concentration ends.') : ''}`);
+      if (B.level >= 2) li.push(`<b>${u('Rücksichtsloser Angriff', 'Reckless Attack')}:</b> ${u('Vorteil auf Stärke-Angriffe bis zu deinem nächsten Zug, Angriffe gegen dich ebenfalls im Vorteil.', 'Advantage on Strength attacks until your next turn; attacks against you also have Advantage.')}`);
+      if (frenzy) li.push(`<b>${u('Raserei', 'Frenzy')}:</b> ${u('Mit Rücksichtslosem Angriff im Kampfrausch: erster Stärke-Treffer im Zug', 'With Reckless Attack while raging: first Strength hit on your turn deals')} +${W6} (${u('Typ der Waffe', 'weapon type')}).`);
+      if (B.berserker && B.level >= 6) li.push(`<b>${u('Geistloser Kampfrausch', 'Mindless Rage')}:</b> ${u('Immun gegen Bezaubert und Verängstigt.', 'Immune to Charmed and Frightened.')}`);
+      li.push(`<b>${u('Dauer', 'Duration')}:</b> ${u('bis zum Ende deines nächsten Zuges, verlängerbar bis 10 Minuten; endet bei schwerer Rüstung oder Kampfunfähigkeit.', 'until the end of your next turn, extendable up to 10 minutes; ends with heavy armor or Incapacitated.')}`);
+      h += `<ul class="ragelist">${li.map(x => '<li>' + x + '</li>').join('')}</ul>`;
+    }
+    // Reiter: Angriffe | Fertigkeiten
+    const tab = WILD.rtabSel || 'atk';
+    if (B.level >= 3) h += `<div class="tabs rtabs${on && R.reck ? ' nostick' : ''}" role="tablist"><button role="tab" data-rt="atk" aria-selected="${tab === 'atk'}">${u('Angriffe', 'Attacks')}</button><button role="tab" data-rt="pk" aria-selected="${tab === 'pk'}">${u('Urwissen', 'Primal Knowledge')}</button></div>`;
+    if (tab === 'atk' || B.level < 3) {
+      const atks = W.barbAttacks(d, B);
+      h += '<div class="atks">';
+      for (const a of atks) {
+        const raged = on && a.str;
+        const m = a.mod + (raged ? B.rageDmg : 0);
+        const dmg = a.dice ? a.dice + (m ? (m > 0 ? '+' : '−') + Math.abs(m) : '') : String(Math.max(1, m));
+        const ready = a.str && frenzy && on && R.reck && !R.fused;
+        h += `<div class="atk"><b>${esc(tr(a.name))}</b><span class="hit">${W.sign(a.hit)}${on && R.reck && a.str ? ` <small class="adv">${u('Vorteil', 'Adv.')}</small>` : ''}</span>
+          <span class="dmg${raged ? ' raged' : ''}">${dmg}${a.type ? ` <span class="dt">${esc(a.type)}</span>` : ''}</span>
+          ${a.extra.length ? `<span class="ex">${a.extra.map(x => `<small title="${esc(x.note)}">+${x.dice} ${esc(x.type)}${x.note ? '*' : ''}</small>`).join(' ')}</span>` : ''}
+          ${ready ? `<div class="frzline"><span>🔥 <b>+${W6}${a.type ? ' ' + esc(a.type) : ''}</b> ${u('Raserei', 'Frenzy')}</span><button class="mini" data-r="fused">${u('Getroffen', 'Hit')}</button></div>` : ''}</div>`;
+      }
+      h += `</div><p class="hint">${on ? u('Orange: inklusive Kampfrausch-Schaden.', 'Orange: includes Rage Damage.') + (frenzy && R.reck && R.fused ? ' ' + u('Raserei in diesem Zug verwendet.', 'Frenzy used this turn.') : '')
+        : u('Ohne Kampfrausch. D&amp;D Beyond zeigt den Kampfrausch-Schaden auf dem Bogen immer mit an.', 'Without Rage. D&amp;D Beyond always includes Rage Damage on the sheet.')}${atks.some(a => a.extra.some(x => x.note)) ? ' ' + u('* nur unter Bedingung.', '* conditional.') : ''}</p>`;
+    } else {
+      const keys = [3, 17, 5, 15, 14];
+      h += `<div class="pk">`;
+      for (const id of keys) {
+        const prof = Math.floor(B.pb * (B.skillMult[id] || 0));
+        const norm = B.mods[W.SKILLS[id][1]] + prof, str = B.mods[0] + prof;
+        // im Kampfrausch: der Wert, den du würfelst (Stärke, wenn sie besser ist); sonst der normale Wert
+        const useStr = on && str > norm;
+        const val = useStr ? str : norm;
+        const abil = W.abil()[useStr ? 0 : W.SKILLS[id][1]];
+        const note = on ? (useStr ? u('statt ', 'instead of ') + W.abil()[W.SKILLS[id][1]] + ' ' + W.sign(norm) : '')
+          : (str > norm ? u('im Kampfrausch ', 'raging ') + W.abil()[0] + ' ' + W.sign(str) : '');
+        h += `<div class="${useStr ? 'better' : ''}"><b>${W.skill(id)}</b><span class="v">${W.sign(val)}</span><span class="a">${abil}</span>${note ? `<small>${note}</small>` : ''}</div>`;
+      }
+      h += `</div><p class="hint">${on ? u('Im Kampfrausch darfst du diese Fertigkeiten mit Stärke würfeln.', 'While raging you can roll these skills with Strength.') : u('Mit Stärke nur im Kampfrausch.', 'Strength only while raging.')}</p>`;
+    }
+    h += `<div class="row small restrow"><button data-u="sync">${u('Von D&amp;D Beyond laden', 'Reload from D&amp;D Beyond')}</button></div>`;
+    return h;
+  }
+
+  function wildRender() {
+    const d = WILD.data;
+    const root = WILD.root;
+    wildLabels();
+    const body = root.getElementById('body');
+    if (!d) { body.innerHTML = '<p class="muted">' + u('Lade Charakter …', 'Loading character …') + '</p>'; return; }
+    if (WILD.mode === 'comp') {
+      const cst = wstate();
+      body.innerHTML = settingsHtml() + `${WILD.msg && WILD.msg.cls === 'warn' ? `<p class="warn">${WILD.msg.text}</p>` : ''}` + compRender(d, cst);
+      return;
+    }
+    if (WILD.mode === 'rage') { body.innerHTML = rageRender(d, wstate()); return; }
+    if (WILD.mode === 'atk') { body.innerHTML = atkRender(d, wstate()); return; }
+    if (WILD.mode === 'res') { body.innerHTML = resRender(d, wstate()); return; }
+    const dr = W.druid(d);
+    const forms = W.forms(d);
+    const st = wstate();
+    if ((st.used === undefined || (cfg.sync && !WILD.busy && !WILD.keepLocal)) && dr.uses) st.used = dr.uses.used;
+    const maxUses = dr.uses ? dr.uses.max : 0;
+    const act = forms.find(b => b.id === st.active);
+    const pips = Array.from({ length: maxUses }, (_, i) => {
+      const on = i < maxUses - (st.used || 0);
+      return `<button class="pip${on ? ' on' : ''}" data-pip="${on ? 'use' : 'back'}" aria-label="${on ? u('Anwendung verbrauchen', 'Spend a use') : u('Anwendung zurück', 'Regain a use')}"><i></i></button>`;
+    }).join('');
+    let h = `<div class="head"><div><b>${esc(d.name)}</b><small>${u('Druide', 'Druid')} ${dr.level}${dr.sub ? ' · ' + esc(tr(dr.sub)) : ''} · ${u('Regeln ', 'Rules ')}${dr.is2024 ? '2024' : '2014'}</small></div>
+      <div class="uses"><small>${u('Anwendungen', 'Uses')}</small><span>${pips}</span></div></div>
+      <div class="row small"><button data-u="sync">${u('Von D&amp;D Beyond laden', 'Reload from D&amp;D Beyond')}</button></div>
+      ${restHtml()}${settingsHtml()}
+      ${WILD.msg && WILD.msg.cls === 'warn' ? `<p class="warn">${WILD.msg.text}</p>` : ''}
+      ${st.conc && !act ? concBox(st, dr, null) : ''}`;
+    if (act) {
+      // TP-Balken: echte TP (ohne Synchronisierung inkl. noch offener Schaden/Heilung) plus temporäre TP
+      const temp = st.temp || 0;
+      const hp = cfg.sync ? dr.hp : Math.max(0, Math.min(dr.maxHp, dr.hp - (st.over || 0) + (st.heal || 0)));
+      const scale = Math.max(dr.maxHp, hp + temp) || 1;
+      const low = hp <= dr.maxHp / 4 ? ' low' : hp <= dr.maxHp / 2 ? ' mid' : '';
+      const pend = !cfg.sync && (st.over || st.heal);
+      const tab = WILD.tab || 'kampf';
+      const P = sheetParts(dr, act, true);
+      const spells = wildSpells(d, dr, st);
+      const tabs = [['kampf', u('Kampf', 'Combat')], ['werte', u('Werte', 'Stats')]].concat(spells ? [['zauber', u('Zauber', 'Spells')]] : []).concat([['gestalten', u('Gestalten', 'Forms')]]);
+      const left = st.start ? Math.max(0, Math.min(1, (st.start + dr.hours * 3600000 - Date.now()) / (dr.hours * 3600000 || 1))) : 0;
+      h += `<div class="hud"><div class="hudtop">${W.pic(act, 'big')}<b>${esc(tr(act.name))}</b><span>${remaining(st, dr)}</span></div>
+        <div class="dur" title="${u('Restdauer', 'Time left')}"><i style="width:${(left * 100).toFixed(1)}%"></i></div>
+        ${st.conc ? concBox(st, dr, P) : ''}
+        <div class="hpbar" role="img" aria-label="${hp} / ${dr.maxHp} ${u('TP', 'HP')}, ${temp} ${u('temporäre TP', 'temp HP')}"><i class="hp${low}" style="width:${(hp / scale * 100).toFixed(1)}%"></i><i class="tp" style="width:${(temp / scale * 100).toFixed(1)}%"></i></div>
+        <div class="hpnums"><span><b>${hp}</b> / ${dr.maxHp} ${u('TP', 'HP')}${pend ? '<sup>*</sup>' : ''}</span>
+          <span class="tpctl"><button class="mini" data-t="-1" aria-label="${u('temp. TP −1', 'temp HP −1')}">−</button><b>${temp}</b> ${u('temp. TP', 'temp HP')}<button class="mini" data-t="1" aria-label="${u('temp. TP +1', 'temp HP +1')}">+</button></span></div>
+        <div class="row dmgrow"><input id="dmg" type="number" inputmode="numeric" min="0" placeholder="0"><button data-dmg>${u('Schaden', 'Damage')}</button><button data-heal class="heal">${u('Heilung', 'Healing')}</button></div>
+        <div class="row quick">${[1, 5, 10].map(n => `<button data-q="${n}">+${n}</button>`).join('')}<button data-q="0" aria-label="${u('Feld leeren', 'Clear')}">C</button></div>
+        ${st.over && !cfg.sync ? `<p class="warn">* ${st.over} ${u('Schaden über die temporären TP hinaus: bitte bei deinen TP auf D&amp;D Beyond abziehen.', 'damage beyond your temp HP: subtract it from your HP on D&amp;D Beyond.')} <button data-ok>${u('Erledigt', 'Done')}</button></p>` : ''}
+        ${st.heal && !cfg.sync ? `<p class="warn healnote">* ${st.heal} ${u('Heilung: bitte bei deinen TP auf D&amp;D Beyond hinzufügen (wirkt nicht auf temporäre TP).', 'healing: add it to your HP on D&amp;D Beyond (does not affect temp HP).')} <button data-ok>${u('Erledigt', 'Done')}</button></p>` : ''}
+        <button class="end" data-end>${u('Zurückverwandeln', 'Leave Wild Shape')}</button></div>
+        <div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" data-tab="${k}" aria-selected="${tab === k}">${l}</button>`).join('')}</div>`;
+      if (tab === 'kampf') h += `<div class="sheet">${P.kv}${P.saves}${P.actions}${P.notes}</div>`;
+      else if (tab === 'werte') h += `<div class="sheet">${P.sub}${P.speed}${P.abil}${P.skills}${P.senses}${P.traits}</div>`;
+      else if (tab === 'zauber') h += spells;
+    }
+    if (!act || (WILD.tab || 'kampf') === 'gestalten') {
+    h += `<h3>${act ? u('Andere Gestalten', 'Other forms') : u('Bekannte Gestalten', 'Known forms')}${dr.known ? ` <small>${forms.length} ${u('von', 'of')} ${dr.known}</small>` : ''}</h3>`;
+    if (!forms.length) h += '<p class="muted">' + u('Keine Tiergestalten hinterlegt. Du kannst sie auf D&amp;D Beyond unter „Wild Shape“ hinzufügen.', 'No Wild Shape forms yet. Add them on D&amp;D Beyond under Wild Shape.') + '</p>';
+    for (const b of forms.filter(x => x !== act)) {
+      const m = W.merge(dr, b);
+      const sp = (b.movements || []).filter(x => x.speed).map(x => (x.movementId === 1 ? '' : W.move(x.movementId) + ' ') + ft(x.speed)).join(' · ');
+      const open = WILD.view === b.id;
+      h += `<div class="card${m.problems.length ? ' bad' : ''}"><button class="cardhead pichead" data-v="${b.id}" aria-expanded="${open}">${W.pic(b)}
+        <span class="ct"><b>${esc(tr(b.name))}</b><span>${u('HG', 'CR')} ${W.crText(b.challengeRatingId)} · ${u('RK', 'AC')} ${m.ac} · ${esc(sp)}</span>${m.problems.length ? `<em class="warn">${m.problems.join(', ')}</em>` : ''}</span></button>
+        ${open ? wildSheet(dr, b, false) : ''}</div>`;
+    }
+    }
+    // Eingabe im Schadensfeld über das Neuzeichnen retten
+    const old = root.getElementById('dmg');
+    const keepVal = old && old.value;
+    body.innerHTML = h;
+    if (keepVal && root.getElementById('dmg') && WILD.keepDmg) root.getElementById('dmg').value = keepVal;
+    WILD.keepDmg = false;
+  }
+
+  function wildClick(e) {
+    if (e.target.matches && e.target.matches('[data-house]')) { cfg.house = e.target.checked; save(); wildRender(); return; }
+    if (e.target.matches && e.target.matches('[data-si]')) { cfg.si = e.target.checked; save(); wildRender(); return; }
+    if (e.target.matches && e.target.matches('[data-sync]')) {
+      cfg.sync = e.target.checked; save();
+      WILD.msg = null;
+      toast({ cls: 'ok', text: cfg.sync ? u('Änderungen werden ab jetzt auf D&amp;D Beyond gespeichert.', 'Changes are now saved to D&amp;D Beyond.') : u('Synchronisierung aus: Änderungen bleiben im Panel.', 'Sync off: changes stay in the panel.') });
+      wildRender(); return;
+    }
+    const t = e.target.closest('button');
+    if (!t) return;
+    if (t.hasAttribute('data-unlock')) {
+      lockClear(); WILD.msg = null; WILD.keepLocal = true;
+      toast({ cls: 'ok', text: u('Speichern wieder freigegeben. Die nächste Änderung wird wieder geprüft.', 'Saving unlocked again. The next change will be checked again.') });
+      wildLoad(true).then(wildRender).catch(wildError); return;
+    }
+    const d = WILD.data;
+    if (!d) return;
+    const dr = W.druid(d);
+    const st = wstate();
+    if ((st.used === undefined || (cfg.sync && !WILD.busy && !WILD.keepLocal)) && dr.uses) st.used = dr.uses.used;
+    if (WILD.busy && t.dataset.u !== 'sync' && !t.dataset.v) return; // erst fertig speichern
+    const max = dr.uses ? dr.uses.max : 0;
+    let sync = null;
+    if (t.dataset.res) {
+      const r = W.resources(d).find(x => x.id === t.dataset.res);
+      if (!r) return;
+      const used = resUsed(r, st);
+      const v = Math.max(0, Math.min(r.max, used + +t.dataset.rd));
+      if (v === used) return;
+      st.res = Object.assign({}, st.res, { [r.id]: v }); wsave(st); wildRender();
+      if (cfg.sync) wildSync({ limited: [{ id: r.id, entityTypeId: r.entityTypeId, used: v, name: r.name, max: r.max }] });
+      return;
+    }
+    if (t.dataset.pact) {
+      const P = W.pact(d); if (!P) return;
+      const used = st.pactUsed !== undefined ? st.pactUsed : P.used;
+      st.pactUsed = Math.max(0, Math.min(P.n, used + +t.dataset.pact)); wsave(st); wildRender(); return;
+    }
+    if (t.dataset.rest && WILD.mode === 'res') {
+      if (W.pact(d)) st.pactUsed = 0; // Paktmagie: kurze und lange Rast
+      const long = t.dataset.rest === 'long';
+      const list = W.resources(d);
+      const ch = [];
+      for (const r of list) {
+        const used = resUsed(r, st);
+        let v = used;
+        if (long && [1, 2].includes(r.reset)) v = 0;
+        else if (!long && r.reset === 1) v = 0;
+        else if (!long && r.oneOnShort) v = Math.max(0, used - 1);
+        if (v !== used) ch.push({ id: r.id, entityTypeId: r.entityTypeId, used: v, name: r.name, max: r.max });
+      }
+      const slotCh = long ? W.slotsMax(d).map((n, i) => i + 1).filter(l => slotUsed(d, st, l) > 0) : [];
+      if (long && !confirmIn({ title: u('Lange Rast?', 'Long Rest?'), sub: (ch.length || slotCh.length) ? (cfg.sync ? u('Auf D&D Beyond ändern:', 'Changes on D&D Beyond:') : u('Im Panel:', 'In the panel:')) : u('Nichts zu erneuern.', 'Nothing to restore.'),
+        lines: ch.map(c => tr(c.name) + ': ' + c.max + '/' + c.max).concat(slotCh.length ? [u('Zauberplätze zurück', 'Spell slots restored')] : []), yes: u('Rast beenden', 'Finish rest'), sel: '[data-rest="long"]' })) return;
+      st.res = Object.assign({}, st.res); for (const c of ch) st.res[c.id] = c.used;
+      if (long) st.slots = Object.fromEntries(W.slotsMax(d).map((n, i) => [i + 1, 0]));
+      WILD.restOpen = false; wsave(st); wildRender();
+      toast({ cls: 'ok', text: (long ? u('Lange Rast', 'Long Rest') : u('Kurze Rast', 'Short Rest')) + ': ' + (ch.length ? ch.length + u(' Ressourcen erneuert', ' resources restored') : u('nichts zu erneuern', 'nothing to restore')) + '.' });
+      if (cfg.sync && (ch.length || slotCh.length)) wildSync({ limited: ch, slots: slotCh.map(l => ({ level: l, used: 0 })) });
+      return;
+    }
+    if (t.dataset.rest) {
+      if (WILD.mode === 'rage') t.dataset.r = t.dataset.rest;
+      else if (t.dataset.rest === 'long') t.dataset.u = 'rest';
+      else t.dataset.u = 'short';
+    }
+    if (t.dataset.m) {
+      const M = Object.assign({}, st.mast);
+      const k = t.dataset.m;
+      if (k === 'next') { M.turn = (M.turn || 1) + 1; M.cleave = false; M.nick = false; M.sap = false; M.vex = M.vex ? M.vex - 1 : 0; }
+      else if (k === 'cleave' || k === 'nick') M[k] = true;
+      else if (k === 'vex') M.vex = 2;
+      else if (k === 'sap') M.sap = true;
+      else if (k === 'vexoff') M.vex = 0;
+      else if (k === 'sapoff') M.sap = false;
+      st.mast = M; wsave(st); wildRender(); return;
+    }
+    if (t.dataset.rt) { WILD.rtabSel = t.dataset.rt; wildRender(); return; }
+    if (t.dataset.r === 'rules') { WILD.rageRules = !WILD.rageRules; wildRender(); return; }
+    if (t.dataset.r || t.dataset.rpip) {
+      const B = W.barb(d);
+      if (!B || !B.uses) return;
+      const max = B.uses.max;
+      const used = (cfg.sync && !WILD.keepLocal) || st.rused === undefined ? B.uses.used : st.rused;
+      const R = Object.assign({}, st.rage);
+      let nu = used, rs = null;
+      if (t.dataset.rpip) nu = Math.max(0, Math.min(max, used + (t.dataset.rpip === 'use' ? 1 : -1)));
+      else if (t.dataset.r === 'start') {
+        if (used >= max && !confirmIn({ title: u('Kampfrausch starten?', 'Enter Rage?'), warn: u('Keine Anwendung mehr übrig.', 'No uses left.'), yes: u('Trotzdem starten', 'Start anyway'), sel: '[data-r="start"]' })) return;
+        nu = Math.min(max, used + 1); R.on = true; R.round = 1; R.start = Date.now(); R.reck = false; R.fused = false;
+        if (B.caster) toast({ cls: 'muted', text: u('Kampfrausch: keine Zauber, Konzentration endet.', 'Rage: no spells, Concentration ends.') });
+      } else if (t.dataset.r === 'reck') { R.reck = !R.reck; if (!R.reck) R.fused = false; }
+      else if (t.dataset.r === 'fused') { R.fused = true; }
+      else if (t.dataset.r === 'next') {
+        const M = Object.assign({}, st.mast); M.turn = (M.turn || 1) + 1; M.cleave = false; M.nick = false; M.sap = false; M.vex = M.vex ? M.vex - 1 : 0; st.mast = M;
+        R.reck = false; R.fused = false; R.round = (R.round || 1) + 1; if (R.round > 100) { R.on = false; toast({ cls: 'muted', text: u('10 Minuten um: Kampfrausch endet.', '10 minutes are up: Rage ends.') }); } }
+      else if (t.dataset.r === 'end') { R.on = false; }
+      else if (t.dataset.r === 'short') { nu = Math.max(0, used - 1); toast({ cls: 'ok', text: u('Kurze Rast: 1 Anwendung Kampfrausch zurück.', 'Short Rest: regained 1 use of Rage.') }); }
+      else if (t.dataset.r === 'long') {
+        if (!confirmIn({ title: u('Lange Rast?', 'Long Rest?'), sub: cfg.sync ? u('Auf D&D Beyond ändern:', 'Changes on D&D Beyond:') : u('Im Panel:', 'In the panel:'),
+          lines: [u('Kampfrausch: alle Anwendungen zurück', 'Rage: all uses restored')].concat(R.on ? [u('Kampfrausch endet', 'Rage ends')] : []), yes: u('Rast beenden', 'Finish rest'), sel: t.dataset.rest ? '[data-rest="long"]' : '[data-r="long"]' })) return;
+        nu = 0; R.on = false;
+        toast({ cls: 'ok', text: u('Lange Rast erledigt. TP und Trefferwürfel bitte auf D&amp;D Beyond erneuern (Knopf „Long Rest“).', 'Long Rest done. Restore HP and Hit Dice on D&amp;D Beyond (Long Rest button).') });
+      }
+      if (t.dataset.r === 'short' || t.dataset.r === 'long') WILD.restOpen = false;
+      st.rage = R; st.rused = nu; wsave(st); wildRender();
+      if (cfg.sync && nu !== used) wildSync({ rage: { used: nu } });
+      return;
+    }
+    if (t.dataset.cv) { WILD.cview = WILD.cview === +t.dataset.cv ? null : +t.dataset.cv; wildRender(); return; }
+    const cid = +(t.dataset.cid || t.dataset.cdmg || t.dataset.cheal || t.dataset.cfull || 0);
+    if (cid) {
+      const c = W.companions(d).find(x => x.id === cid);
+      if (!c) return;
+      if (t.dataset.cq !== undefined) {
+        const inp = WILD.root.getElementById('cdmg-' + cid);
+        inp.value = +t.dataset.cq ? (parseInt(inp.value, 10) || 0) + +t.dataset.cq : '';
+        return;
+      }
+      const H = compHp(c, st);
+      let { removed, temp } = H;
+      const n = Math.max(0, parseInt((WILD.root.getElementById('cdmg-' + cid) || {}).value, 10) || 0);
+      if (t.dataset.ct) temp = Math.max(0, temp + +t.dataset.ct);
+      else if (t.dataset.cdmg) { if (!n) return; const a = Math.min(temp, n); temp -= a; removed = Math.min(H.max, removed + n - a); }
+      else if (t.dataset.cheal) { if (!n) return; removed = Math.max(0, removed - n); }
+      else if (t.dataset.cfull) { removed = 0; temp = 0; }
+      st.comp = Object.assign({}, st.comp, { [cid]: { removed, temp } });
+      wsave(st); wildRender();
+      if (cfg.sync) wildSync({ creatureHp: { id: cid, removed, temp } });
+      return;
+    }
+    if (t.hasAttribute('data-settings')) { WILD.settings = false; wildRender(); return; }
+    if (t.dataset.theme) { cfg.theme = t.dataset.theme; save(); wildRender(); return; }
+    if (t.hasAttribute('data-concend') || t.dataset.conc) {
+      if (t.hasAttribute('data-concend') || t.dataset.conc === 'lost') st.conc = null;
+      st.concCheck = 0; wsave(st); wildRender(); return;
+    }
+    if (t.dataset.tab) { WILD.tab = t.dataset.tab; WILD.view = null; wildRender(); return; }
+    if (t.dataset.q !== undefined) {
+      const inp = WILD.root.getElementById('dmg');
+      inp.value = +t.dataset.q ? (parseInt(inp.value, 10) || 0) + +t.dataset.q : '';
+      return;
+    }
+    if (t.dataset.pip) {
+      if (!max) return;
+      const v = Math.max(0, Math.min(max, (st.used || 0) + (t.dataset.pip === 'use' ? 1 : -1)));
+      if (v === (st.used || 0)) return;
+      st.used = v; wsave(st); wildRender();
+      if (cfg.sync) wildSync({ used: v });
+      return;
+    }
+    if (t.dataset.sp) { WILD.spView = WILD.spView === t.dataset.sp ? null : t.dataset.sp; wildRender(); return; }
+    if (t.dataset.cast || t.dataset.slotback) {
+      const l = +(t.dataset.cast || t.dataset.slotback), add = t.dataset.cast ? 1 : -1;
+      const n = W.slotsMax(d)[l - 1] || 0;
+      const cur = slotUsed(d, st, l);
+      const v = Math.max(0, Math.min(n, cur + add));
+      if (v === cur) return;
+      st.slots = Object.assign({}, st.slots, { [l]: v });
+      if (t.dataset.spid && add > 0) {
+        const sp = (WILD.spells || []).find(x => 's' + (x.definition.id || x.definition.name) === t.dataset.spid);
+        if (sp && sp.definition.concentration) {
+          if (st.conc && st.conc !== sp.definition.name) toast({ cls: 'muted', text: u('Konzentration auf ', 'Concentration on ') + esc(tr(st.conc)) + u(' endet.', ' ends.') });
+          st.conc = sp.definition.name; st.concCheck = 0;
+        }
+      }
+      wsave(st); wildRender();
+      if (cfg.sync) wildSync({ slots: [{ level: l, add }] });
+      return;
+    }
+    if (t.dataset.v) WILD.view = WILD.view === (isNaN(t.dataset.v) ? t.dataset.v : +t.dataset.v) ? null : (isNaN(t.dataset.v) ? t.dataset.v : +t.dataset.v);
+    else if (t.dataset.go) {
+      const b = W.forms(d).find(x => x.id === +t.dataset.go);
+      const m = W.merge(dr, b);
+      const newTemp = Math.max(m.tmp, dr.tempHp || 0); // temporäre TP addieren sich nicht: der höhere Wert zählt
+      const newUsed = max ? Math.min(max, (st.used || 0) + 1) : undefined;
+      const q = [];
+      let warn = '';
+      if (max && (st.used || 0) >= max) warn = u('Keine Anwendung mehr übrig.', 'No uses left.');
+      if (cfg.sync) {
+        if (max) q.push(u('Anwendungen ', 'Uses ') + (st.used || 0) + ' → ' + newUsed);
+        if (dr.is2024 && newTemp !== (dr.tempHp || 0)) q.push(u('Temp. TP ', 'Temp HP ') + (dr.tempHp || 0) + ' → ' + newTemp);
+        q.push(tr(b.name) + u(' als aktive Gestalt', ' as active form'));
+      }
+      if ((warn || q.length) && !confirmIn({ title: u('In ' + tr(b.name) + ' verwandeln?', 'Wild Shape into ' + tr(b.name) + '?'), warn,
+        sub: q.length ? u('Auf D&D Beyond ändern:', 'Changes on D&D Beyond:') : '', lines: q, yes: u('Verwandeln', 'Transform'), sel: `[data-go="${b.id}"]` })) return;
+      st.active = b.id; st.start = Date.now(); st.over = 0; st.heal = 0;
+      st.temp = newTemp;
+      if (max) st.used = newUsed;
+      WILD.view = null; WILD.tab = 'kampf';
+      sync = { usedAdd: max ? 1 : 0, tempMin: dr.is2024 ? newTemp : 0, active: b.id };
+    } else if (t.dataset.t) { st.temp = Math.max(0, (st.temp || 0) + +t.dataset.t); sync = { temp: st.temp }; WILD.keepDmg = true; }
+    else if (t.hasAttribute('data-dmg')) {
+      const inp = WILD.root.getElementById('dmg');
+      const n = Math.max(0, parseInt(inp.value, 10) || 0);
+      if (!n) return;
+      const absorbed = Math.min(st.temp || 0, n);
+      st.temp = (st.temp || 0) - absorbed;
+      if (st.conc) st.concCheck = Math.min(30, Math.max(10, Math.floor(n / 2)));
+      if (cfg.sync) sync = { temp: st.temp, damage: n - absorbed };
+      else { // offene Heilung zuerst verrechnen
+        const rest = n - absorbed, fromHeal = Math.min(st.heal || 0, rest);
+        st.heal = (st.heal || 0) - fromHeal;
+        st.over = (st.over || 0) + rest - fromHeal;
+      }
+    } else if (t.hasAttribute('data-heal')) {
+      // Heilung gibt nur echte TP zurück, die temporären TP bleiben unverändert
+      const n = Math.max(0, parseInt(WILD.root.getElementById('dmg').value, 10) || 0);
+      if (!n) return;
+      if (cfg.sync) sync = { heal: n };
+      else {
+        const fromOver = Math.min(st.over || 0, n);
+        st.over = (st.over || 0) - fromOver;
+        st.heal = (st.heal || 0) + n - fromOver;
+      }
+    } else if (t.hasAttribute('data-ok')) { st.over = 0; st.heal = 0; }
+    else if (t.hasAttribute('data-end')) { st.active = null; st.start = 0; st.temp = 0; st.over = 0; st.heal = 0; sync = { inactive: true }; }
+    else if (t.dataset.u === 'short') {
+      st.used = Math.max(0, (st.used || 0) - 1); sync = { used: st.used }; WILD.restOpen = false;
+      toast({ cls: 'ok', text: u('Kurze Rast: 1 Anwendung Tiergestalt zurück.', 'Short Rest: regained 1 use of Wild Shape.') });
+    }
+    else if (t.dataset.u === 'rest') {
+      // Lange Rast (Regeln 2024): alle TP zurück, temporäre TP verfallen, Anwendungen und Zauberplätze zurück.
+      // Eine Tiergestalt, die keine 8 Stunden mehr hält, endet während der Rast.
+      const lv = W.slotsMax(d).map((n, i) => i + 1).filter(l => slotUsed(d, st, l) > 0);
+      const ends = !!st.active && st.start + dr.hours * 3600000 - Date.now() < 8 * 3600000;
+      const ch = [];
+      if (cfg.sync && dr.hp < dr.maxHp) ch.push(u('TP ', 'HP ') + dr.hp + ' → ' + dr.maxHp);
+      if (dr.tempHp || st.temp) ch.push(u('temp. TP ', 'temp HP ') + (cfg.sync ? dr.tempHp : st.temp || 0) + ' → 0');
+      if (max && (st.used || 0)) ch.push(u('Anwendungen zurück', 'uses restored'));
+      if (lv.length) ch.push(u('Zauberplätze zurück', 'spell slots restored'));
+      if (ends) ch.push(u('Tiergestalt endet', 'Wild Shape ends'));
+      if (!confirmIn({ title: u('Lange Rast?', 'Long Rest?'), sub: ch.length ? (cfg.sync ? u('Auf D&D Beyond ändern:', 'Changes on D&D Beyond:') : u('Im Panel:', 'In the panel:')) : u('Nichts zu erneuern.', 'Nothing to restore.'),
+        lines: ch, yes: u('Rast beenden', 'Finish rest'), sel: t.dataset.rest ? '[data-rest="long"]' : '[data-u="rest"]' })) return;
+      WILD.restOpen = false;
+      st.used = 0; st.slots = Object.fromEntries(W.slotsMax(d).map((n, i) => [i + 1, 0]));
+      st.temp = 0; st.over = 0; st.heal = 0; st.conc = null; st.concCheck = 0;
+      if (ends) { st.active = null; st.start = 0; }
+      sync = { used: 0, slots: lv.map(l => ({ level: l, used: 0 })), fullHp: true, temp: 0, inactive: ends || undefined };
+      if (!cfg.sync) toast({ cls: 'ok', text: u('Lange Rast im Panel erledigt. Deine TP und Trefferwürfel bitte auch auf D&amp;D Beyond erneuern (Knopf „Long Rest“).', 'Long Rest done in the panel. Please also restore your HP and Hit Dice on D&amp;D Beyond (Long Rest button).') });
+    }
+    else if (t.dataset.u === 'sync') { delete st.used; wsave(st); WILD.msg = null; WILD.keepLocal = !!WILD.lock; wildLoad(true).then(wildRender).catch(wildError); return; }
+    wsave(st);
+    wildRender();
+    if (sync && cfg.sync) wildSync(sync);
+  }
+  // Rückfrage im Panel statt window.confirm (Dialoge blockieren die Seite)
+  // Rückfrage als Fenster unten am Bildschirm (dort, wo der Daumen ist), statt window.confirm (Dialoge blockieren die Seite).
+  // Nach „Ja“ wird derselbe Knopf noch einmal ausgelöst; dann gibt confirmIn true zurück.
+  function confirmIn(o) {
+    const a = WILD.root.getElementById('ask');
+    if (a.dataset.ok === '1') { a.dataset.ok = ''; askClose(); return true; }
+    const set = (id, v) => { const e = WILD.root.getElementById(id); e.textContent = v || ''; e.hidden = !v; };
+    set('asktitle', o.title); set('askwarn', o.warn); set('asksub', o.sub);
+    WILD.root.getElementById('asklist').innerHTML = (o.lines || []).map(l => '<li>' + esc(l) + '</li>').join('');
+    WILD.root.getElementById('askyes').textContent = o.yes || u('Ja', 'Yes');
+    WILD.pendingSel = o.sel || null;
+    WILD.root.getElementById('toast').hidden = true;
+    a.hidden = false;
+    requestAnimationFrame(() => { a.classList.add('open'); WILD.root.getElementById('askyes').focus({ preventScroll: true }); });
+    return false;
+  }
+  function askClose() { const a = WILD.root.getElementById('ask'); a.classList.remove('open'); a.hidden = true; }
+  // Kurze Einblendung unten, verschwindet von selbst (Fehler bleiben zusätzlich im Panel stehen)
+  function toast(msg) {
+    const t = WILD.root && WILD.root.getElementById('toast');
+    if (!t || !msg) return;
+    t.className = msg.cls; t.innerHTML = msg.text; t.hidden = false;
+    clearTimeout(WILD.toastTimer);
+    if (msg.cls !== 'muted' || !/…$/.test(msg.text)) WILD.toastTimer = setTimeout(() => { t.hidden = true; }, msg.cls === 'warn' ? 6000 : 3000);
+  }
+  function wildError(err) {
+    WILD.root.getElementById('body').innerHTML = `<p class="warn">${u('Charakter konnte nicht geladen werden', 'Could not load the character')} (${esc(err.message || err)}). ${u('Bist du auf D&amp;D Beyond angemeldet?', 'Are you signed in to D&amp;D Beyond?')}</p>`;
+  }
+
+  function wildToggle(v, mode) {
+    mode = mode || WILD.mode || 'wild';
+    if (v === undefined) v = !(WILD.open && WILD.mode === mode);
+    WILD.mode = mode;
+    WILD.open = v;
+    WILD.root.getElementById('panel').hidden = !WILD.open;
+    WILD.root.getElementById('panel').classList.toggle('compmode', mode === 'comp');
+    WILD.root.getElementById('panel').classList.toggle('ragemode', mode === 'rage');
+    WILD.root.getElementById('rtab').setAttribute('aria-expanded', String(WILD.open && mode === 'rage'));
+    WILD.root.getElementById('atab').setAttribute('aria-expanded', String(WILD.open && mode === 'atk'));
+    WILD.root.getElementById('panel').classList.toggle('atkmode', mode === 'atk');
+    WILD.root.getElementById('panel').classList.toggle('resmode', mode === 'res');
+    WILD.root.getElementById('wtab').setAttribute('aria-expanded', String(!!WILD.open));
+    WILD.root.getElementById('wtab').setAttribute('aria-expanded', String(WILD.open && mode === 'wild'));
+    WILD.root.getElementById('ctab').setAttribute('aria-expanded', String(WILD.open && mode === 'comp'));
+    clearInterval(WILD.timer);
+    if (WILD.open) {
+      wildRender();
+      wildLoad(false).then(wildRender).catch(wildError);
+      WILD.timer = setInterval(() => { if (wstate().active) wildRender(); }, 30000);
+    }
+  }
+
+  function buildWild() {
+    const host = document.createElement('div');
+    host.id = 'ddb-de-wild';
+    const root = host.attachShadow({ mode: 'open' });
+    WILD.host = host; WILD.root = root;
+    root.innerHTML = `<style>
+      :host{all:initial;--bg:#fdfaf5;--card:#fff;--fg:#222;--muted:#5f5f5f;--line:#d4d0c8;--chip:#ece6dc;--beast:#fbeeee;--beastline:#e3b4b4;--warn:#b00020;--good:#1b6e2a;--tp:#2b6fa8}
+      :host(.dark){--bg:#1b1e22;--card:#262a30;--fg:#e9e6e1;--muted:#a3a7ad;--line:#3b4048;--chip:#30353c;--beast:#3a2526;--beastline:#6b3a3c;--warn:#ff7a85;--good:#6fd18a;--tp:#7cbcf2}
+      :host(.dark) #panel{border-color:#8f2626}:host(.dark) .hpbar{background:#30353c}
+      *{box-sizing:border-box;font-family:system-ui,sans-serif}
+      #wtab{position:fixed;left:0;z-index:2147483646;width:36px;height:44px;padding:0;border:1px solid #777;border-left:0;border-radius:0 10px 10px 0;
+        background:#1d2226;color:#fff;font-size:20px;opacity:.8;cursor:pointer}
+      #wtab[aria-expanded=true]{opacity:1;background:#c53131}
+      #ctab{position:fixed;left:0;z-index:2147483646;width:36px;height:44px;padding:0;border:1px solid #777;border-left:0;border-radius:0 10px 10px 0;
+        background:#1d2226;color:#fff;font-size:20px;opacity:.8;cursor:pointer;min-height:0}
+      #ctab[aria-expanded=true]{opacity:1;background:#2e7d5b}#ctab[hidden],#wtab[hidden],#rtab[hidden]{display:none}
+      #rtab{position:fixed;left:0;z-index:2147483646;width:36px;height:44px;padding:0;border:1px solid #777;border-left:0;border-radius:0 10px 10px 0;
+        background:#1d2226;color:#fff;font-size:20px;opacity:.8;cursor:pointer;min-height:0}
+      #rtab[aria-expanded=true]{opacity:1;background:#d35400}
+      #atab{position:fixed;left:0;z-index:2147483646;width:36px;height:44px;padding:0;border:1px solid #777;border-left:0;border-radius:0 10px 10px 0;
+        background:#1d2226;color:#fff;font-size:19px;opacity:.8;cursor:pointer;min-height:0}
+      #atab[aria-expanded=true]{opacity:1;background:#3d5a80}#atab[hidden]{display:none}
+      #wtab.lit{opacity:1;box-shadow:0 0 0 2px #d35400}
+      #wtab.warn::after{content:'⚠';position:absolute;right:-8px;top:-8px;font-size:14px;background:#ffd23f;color:#000;border-radius:50%;width:20px;height:20px;line-height:20px;text-align:center}
+      #modes{position:relative;display:flex;gap:4px;overflow-x:auto;margin:0 -12px;padding:6px 12px;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:none}
+      #modes[hidden]{display:none}
+      #modes button{flex:1 0 auto;display:flex;flex-direction:column;align-items:center;gap:0;min-height:48px;min-width:64px;padding:4px 6px;border:0;border-radius:10px;background:var(--chip);font-size:12px;font-weight:600;color:var(--fg)}
+      #modes button i{font-style:normal;font-size:19px;line-height:1.2}
+      #modes button[aria-selected=true]{color:#fff}
+      #modes .md-wild[aria-selected=true]{background:#c53131}#modes .md-comp[aria-selected=true]{background:#2e7d5b}#modes .md-rage[aria-selected=true]{background:#d35400}
+      #modes .md-atk[aria-selected=true]{background:#3d5a80}#modes .md-res[aria-selected=true]{background:#2a7f7f}
+      #panel.resmode{border-color:#2a7f7f}#panel.resmode .bar{background:#2a7f7f}#panel.resmode h3{border-color:#2a7f7f}
+      .reslist{display:grid;gap:2px;margin:4px 0 8px}
+      .res{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 2px;border-bottom:1px solid var(--line)}
+      .res .rn{font-size:15px;font-weight:600;display:flex;flex-direction:column}.res .rn small{font-weight:400;font-size:12px;color:var(--muted)}
+      .res.empty .rn{color:var(--muted)}
+      .respips{display:flex;flex-wrap:wrap;justify-content:flex-end;max-width:62%}
+      .pip.pactpip i{border-color:#6b3fa0}.pip.pactpip.on i{background:#6b3fa0}
+      .pip.respip i{border-color:#2a7f7f}.pip.respip.on i{background:#2a7f7f}
+      .rescnt{display:flex;align-items:center;gap:6px}.rescnt b{font-size:20px;min-width:30px;text-align:right}.rescnt small{color:var(--muted)}
+      .rescnt button.mini{min-width:40px;min-height:38px;font-size:20px;padding:0}
+      #rtab.lit{opacity:1;box-shadow:0 0 0 2px #d35400}
+      #rtab.warn::after{content:'⚠';position:absolute;right:-8px;top:-8px;font-size:14px;background:#ffd23f;color:#000;border-radius:50%;width:20px;height:20px;line-height:20px;text-align:center}
+      #panel{position:fixed;left:8px;right:8px;bottom:8px;max-height:82vh;overflow:auto;z-index:2147483646;background:var(--bg);color:var(--fg);
+        border:2px solid #c53131;border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.45);padding:10px 12px 16px;font-size:15px;line-height:1.35;-webkit-overflow-scrolling:touch}
+      #panel[hidden],#ask[hidden],#toast[hidden],#ask [hidden]{display:none}
+      .bar{position:sticky;top:-10px;margin:-10px -12px 8px;padding:2px 4px 2px 12px;background:#c53131;color:#fff;display:flex;justify-content:space-between;align-items:center;font-weight:700;z-index:2}
+      .bar button{background:none;border:0;color:#fff;font-size:22px;min-width:44px;min-height:36px}
+      .head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+      .head small,.uses small{display:block;color:var(--muted);font-size:12px}
+      .uses span{display:flex;gap:4px;justify-content:flex-end}
+      .pip{min-height:0;min-width:0;width:30px;height:34px;padding:0;border:0;background:none;display:inline-flex;align-items:center;justify-content:center}
+      .pip i{width:18px;height:18px;border-radius:50%;border:2px solid #c53131;display:block}
+      .pip.on i{background:#c53131}
+      .slotpip{width:28px;height:32px}.slotpip i{width:15px;height:15px;border-color:#3a6ea5}.slotpip.on i{background:#3a6ea5}
+      .uses span{gap:0}
+      .row{display:flex;gap:6px;margin:8px 0;flex-wrap:wrap}
+      .row.small button{font-size:13px;padding:6px 8px}
+      button{font:inherit;border:1px solid var(--line);background:var(--card);border-radius:8px;padding:8px 10px;min-height:40px;color:var(--fg);cursor:pointer}
+      button:focus-visible,input:focus-visible{outline:2px solid #c53131;outline-offset:1px}
+      input{font:inherit;background:var(--card);color:var(--fg);flex:1;min-width:0;padding:8px;border:1px solid var(--line);border-radius:8px;min-height:40px}
+      h3{margin:14px 0 6px;font-size:16px;border-bottom:2px solid #c53131;padding-bottom:2px}
+      h3 small{font-weight:400;color:var(--muted);font-size:12px}
+      h4{margin:10px 0 4px;font-size:14px;color:#c53131;text-transform:uppercase;letter-spacing:.04em}
+      .card{border:1px solid var(--line);border-radius:10px;margin:6px 0;background:var(--card);overflow:hidden}
+      .card.bad{opacity:.65}
+      .cardhead{display:block;width:100%;text-align:left;border:0;border-radius:0;background:none;padding:10px}
+      .cardhead b{display:block;font-size:16px}
+      .cardhead span{font-size:13px;color:var(--muted)}
+      .warn{color:var(--warn);font-style:normal;font-size:13px;display:block}
+      .muted{color:var(--muted);font-size:13px}
+      .ok{color:var(--good);font-size:13px}
+      .healnote{color:var(--good)}
+      .slots{display:flex;flex-wrap:wrap;gap:6px 14px;margin:6px 0}
+      .slot{display:flex;align-items:center;gap:6px}.slot small{font-size:12px;color:var(--muted)}
+      .slot span{display:flex;gap:3px}.slot i{width:13px;height:13px;border-radius:50%;border:2px solid #3a6ea5}.slot i.on{background:#3a6ea5}
+      button.mini{min-height:28px;padding:2px 8px;font-size:13px}
+      .meta{font-size:13px;color:var(--muted);margin:4px 0}
+      button[disabled]{opacity:.45}
+      button.heal{border-color:var(--good);color:var(--good)}
+      .sheet{padding:0 10px 10px}
+      .card .sheet{border-top:1px solid var(--line);padding-top:8px}
+      .sub{color:var(--muted);font-size:13px;margin:4px 0 8px}
+      .kv{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:6px 0}
+      .kv div{border:1px solid var(--line);border-radius:8px;text-align:center;padding:4px;background:var(--card)}
+      .kv b{display:block;font-size:11px;color:var(--muted);text-transform:uppercase}
+      .kv span{display:block;font-size:24px;font-weight:700}
+      .kv small{display:block;font-size:10px;color:var(--muted);min-height:12px}
+      .abil{display:grid;grid-template-columns:repeat(6,1fr);gap:4px;margin:6px 0}
+      .ab{border:1px solid var(--line);border-radius:8px;text-align:center;padding:3px 0;background:var(--card)}
+      .ab.beast{background:var(--beast);border-color:var(--beastline)}
+      .ab b{display:block;font-size:11px}.ab span{display:block;font-size:12px;color:var(--muted)}.ab i{display:block;font-style:normal;font-weight:700;font-size:17px}
+      .ab small{display:block;font-size:10px;color:var(--muted)}
+      .hint{font-size:12px;color:var(--muted);margin:2px 0 8px}
+      p{margin:6px 0}
+      .rt p{margin:4px 0}.rt{font-size:14px}
+      ul{margin:4px 0;padding-left:18px;font-size:14px}
+      sup{color:#c53131;font-size:9px}
+      .go{width:100%;margin-top:10px;background:#c53131;color:#fff;border-color:#c53131;font-weight:700}
+      .hud{border:2px solid #c53131;border-radius:12px;padding:8px 10px;background:var(--card);margin:8px 0}
+      .hudtop{display:flex;justify-content:space-between;align-items:baseline}
+      .hudtop b{font-size:18px}.hudtop span{font-size:13px;color:var(--muted)}
+      .hpbar{display:flex;height:16px;border-radius:8px;background:var(--chip);overflow:hidden;margin:8px 0 4px}
+      .hpbar i{display:block;height:100%;transition:width .25s}
+      .hpbar .hp{background:#2e8b57}.hpbar .hp.mid{background:#d39b1e}.hpbar .hp.low{background:#c53131}
+      .hpbar .tp{background:#3a8fd6}
+      .hpnums{display:flex;justify-content:space-between;align-items:center;font-size:14px}
+      .hpnums b{font-size:20px}.tpctl{display:flex;align-items:center;gap:6px;color:var(--tp)}.tpctl b{font-size:17px}
+      .tpctl button.mini{min-width:38px;min-height:36px;padding:0;font-size:20px;line-height:1}
+      .dmgrow input{flex:1 1 60px;min-width:60px;font-size:20px;text-align:center}
+      .dmgrow button{flex:1 1 auto;min-height:46px}
+      .quick{margin-top:-2px}.quick button{flex:1;min-height:38px;padding:4px}
+      .tabs{position:sticky;top:26px;z-index:1;display:flex;gap:4px;margin:10px 0 4px;background:var(--bg);padding:4px 0;border-bottom:2px solid #c53131}
+      .tabs button{flex:1;min-height:40px;border:0;border-radius:8px 8px 0 0;background:var(--chip);font-weight:600;padding:6px 4px}
+      .tabs button[aria-selected=true]{background:#c53131;color:#fff}
+      .saves{display:flex;flex-wrap:wrap;gap:4px 12px;margin:8px 0;font-size:14px}.saves small{width:100%;color:var(--muted);font-size:12px}
+      .kv .sm{font-size:14px;line-height:1.3}
+      .end{width:100%;margin-top:4px}
+      .sw{display:flex;align-items:center;gap:8px;font-size:14px;margin:4px 0;min-height:36px}
+      .sw input{flex:none;width:22px;height:22px;min-height:0;accent-color:#c53131}
+      .hr{color:#c53131}small.hr{font-size:10px;margin:0 2px 0 3px;color:var(--muted)}
+      #ask{position:fixed;inset:0;z-index:2147483647}
+      #ask .shade{position:absolute;inset:0;background:rgba(0,0,0,.45);opacity:0;transition:opacity .2s}
+      #ask .dlg{position:absolute;left:8px;right:8px;bottom:8px;max-width:560px;margin:0 auto;background:var(--bg);color:var(--fg);border-radius:16px;
+        border-top:4px solid #c53131;padding:16px 16px 12px;box-shadow:0 -6px 30px rgba(0,0,0,.35);transform:translateY(110%);transition:transform .22s ease-out;
+        padding-bottom:max(12px,env(safe-area-inset-bottom))}
+      #ask.open .shade{opacity:1}#ask.open .dlg{transform:none}
+      #asktitle{display:block;font-size:19px;margin-bottom:6px}
+      #asksub{margin:6px 0 2px;color:var(--muted);font-size:14px}#askwarn{font-size:14px;margin:4px 0}
+      #asklist{margin:0 0 8px;padding-left:20px;font-size:15px}#asklist li{margin:2px 0}
+      .dlgbtns{display:flex;gap:8px;margin-top:10px}.dlgbtns button{flex:1;min-height:50px;font-size:16px;font-weight:600}
+      #askyes{background:#c53131;border-color:#c53131;color:#fff}
+      #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:max(16px,env(safe-area-inset-bottom));z-index:2147483647;max-width:min(92vw,520px);
+        padding:10px 14px;border-radius:12px;background:#1d2226;color:#fff;font-size:14px;box-shadow:0 6px 20px rgba(0,0,0,.35)}
+      #toast.ok{background:#1b6e2a}#toast.warn{background:#b00020}#toast.muted{background:#1d2226}
+      .barr{display:flex;align-items:center}
+      #panel.compmode{border-color:#2e7d5b}#panel.compmode .bar{background:#2e7d5b}
+      #panel.atkmode{border-color:#3d5a80}#panel.atkmode .bar{background:#3d5a80}#panel.atkmode h3{border-color:#3d5a80}
+      .mastbar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px 0;padding:6px 8px 6px 12px;border-radius:10px;background:rgba(61,90,128,.12);font-weight:700}
+      .mastbar button{min-height:40px;background:#3d5a80;border-color:#3d5a80;color:#fff;font-weight:700}
+      .mrems{display:flex;flex-direction:column;gap:6px;margin:6px 0}
+      .mrem{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 6px 6px 10px;border-radius:8px;font-size:14px;font-weight:600}
+      .mrem.vex{background:#dceaf7;color:#1d3c5c}.mrem.sap{background:#efe3f7;color:#43205e}.mrem.used{background:var(--chip);color:var(--muted)}
+      .mrem button.mini{min-height:30px;min-width:34px;padding:0}
+      .mast{width:100%;margin-top:4px;padding:6px 8px;border-radius:8px;background:rgba(61,90,128,.10);font-size:14px;border-left:4px solid #3d5a80}
+      .mast .mhead{display:flex;align-items:center;justify-content:space-between;gap:8px}.mast .mhead b{color:#3d5a80}
+      .mast .mhead button.mini{min-height:32px;background:#3d5a80;border-color:#3d5a80;color:#fff;font-weight:700}
+      .mast.used{opacity:.6}.mast.none{background:none;border-left-color:var(--line);color:var(--muted);font-size:13px}
+      :host(.dark) .mast .mhead b{color:#9cc3ef}:host(.dark) .mrem.vex{background:#1f3550;color:#cfe4fb}:host(.dark) .mrem.sap{background:#3a2650;color:#ecdcfb}
+      #panel.ragemode{border-color:#d35400}#panel.ragemode .bar{background:#d35400}
+      .rpip i{border-color:#d35400}.rpip.on i{background:#d35400}
+      .ragego{width:100%;min-height:58px;margin:10px 0;background:#d35400;border-color:#d35400;color:#fff;font-size:18px;font-weight:700}
+      .ragego small{display:block;font-size:12px;font-weight:400;opacity:.9}
+      .ragebox{border:2px solid #d35400;border-radius:12px;padding:8px 10px;margin:8px 0;background:rgba(211,84,0,.08)}
+      .rtop{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}.rtop b{font-size:18px}.rtop small{color:var(--muted);font-size:12px}
+      .chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+      .chips span{display:inline-flex;align-items:center;gap:4px;padding:4px 9px;border-radius:14px;background:rgba(211,84,0,.12);color:var(--fg);font-size:13px}
+      .chips i{font-style:normal}.chips.off span{background:var(--chip);color:var(--muted)}
+      .chipmore{min-height:28px;padding:2px 10px;font-size:13px;border-radius:14px}
+      .rtabs{top:30px}.rtabs.nostick{position:static}.rtabs button[aria-selected=true]{background:#d35400}#panel.ragemode .tabs{border-bottom-color:#d35400}
+      .ragebox .row button,.ragenext{min-height:46px}.restrow{margin-top:14px;opacity:.85}
+      .atk .dmg.raged{color:#d35400}
+      .reck .reckwarn{display:block;margin:0;padding:0;border:0;background:none;color:#ffd23f;font-size:13px;font-weight:700}
+      .ragebox .dur i{background:#d35400}
+      .ragenext{flex:2;background:#d35400;border-color:#d35400;color:#fff;font-weight:700;min-height:50px}.ragebox .row button{min-height:50px;flex:1}
+      .ragelist li{margin:3px 0}
+      .reck{width:100%;margin-top:6px;min-height:46px;font-weight:600;border:2px solid #d35400;color:#d35400;background:var(--card)}
+      .atk .dt{font-size:14px;font-weight:600;color:var(--muted)}
+      .atk small.adv{color:#d35400;font-weight:700}
+      .reckbar{position:sticky;top:26px;z-index:2;margin:0 -12px 6px;padding:6px 12px;background:#ffd23f;color:#3a2400;font-weight:700;font-size:14px;border-bottom:2px solid #b38700}
+      .reck.on{background:#7a2e00;border-color:#7a2e00;color:#fff}
+      .frz{margin:6px 0 0;padding:6px 8px;border-radius:8px;background:#7a2e00;color:#fff;font-size:14px}.frz.used{background:var(--chip);color:var(--muted)}
+      .frzline{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px;padding:4px 6px 4px 8px;border-radius:8px;background:#7a2e00;color:#fff;font-size:14px}
+      .frzline button.mini{min-height:34px;background:#fff;color:#7a2e00;border-color:#fff;font-weight:700}.ragelist.off{opacity:.6}
+      .atks{display:grid;gap:6px;margin:6px 0}
+      .atk{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;border:1px solid var(--line);border-radius:8px;padding:6px 8px;background:var(--card)}
+      .atk b{flex:1 1 140px;font-size:15px}.atk .hit{font-weight:700;font-size:17px}
+      .atk .dmg{font-weight:700;font-size:17px;min-width:84px;text-align:right}.atk .ex{width:100%;text-align:right}.atk small{font-weight:400;color:var(--muted)}
+      #panel.ragemode h3{border-color:#d35400}
+      .atk .rd{order:4;width:100%;font-style:normal;font-size:12px;color:#d35400}.atk .rd + .rd{order:5}.atk .rd.off{color:var(--muted)}
+      .pk{display:grid;gap:4px;margin:6px 0}
+      .pk div{display:grid;grid-template-columns:1fr auto auto;align-items:baseline;gap:0 8px;border-bottom:1px solid var(--line);padding:6px 2px;font-size:14px}
+      .pk b{font-size:15px;font-weight:600}.pk .v{font-size:19px;font-weight:700;text-align:right;min-width:36px}.pk .a{font-size:13px;font-weight:600;color:var(--muted);min-width:30px}
+      .pk small{grid-column:1/-1;font-size:12px;color:var(--muted)}.pk .better .v,.pk .better .a{color:#d35400}
+      .comp .pic.big{border-color:#2e7d5b}
+      .comp .sheet{border-top:1px solid var(--line);padding-top:8px}
+      button.mini.full{width:100%;min-height:36px;margin:2px 0 6px}
+      #syncdot{font-size:15px;padding:2px 6px;border-radius:10px;background:rgba(255,255,255,.22);margin-right:2px}
+      #syncdot.locked{background:#b3261e}
+      #guard{padding:8px 12px 0}
+      .guard{border:1px solid #c98a00;background:#fff6dd;color:#4a3500;border-radius:10px;padding:8px 10px;margin-bottom:6px;font-size:13px}
+      .guard.lock{border-color:#b3261e;background:#fdecea;color:#5c1410}
+      .guard p{margin:4px 0}.guard button{margin-top:4px;padding:6px 10px;border-radius:8px;border:1px solid currentColor;background:transparent;color:inherit;font:inherit}
+      :host(.dark) .guard{background:#3a2f12;color:#ffe3a3}:host(.dark) .guard.lock{background:#3d1714;color:#ffc9c3}
+      #gear{font-size:20px}#restbtn{font-size:20px}#restbtn[aria-expanded=true]{background:rgba(255,255,255,.25);border-radius:10px}
+      .restpop{display:flex;gap:8px;margin:8px 0}
+      .restpop button{flex:1;display:flex;align-items:center;gap:10px;min-height:56px;text-align:left;border:2px solid var(--line);background:var(--card)}
+      .restpop i{font-style:normal;font-size:26px}.restpop span{display:flex;flex-direction:column;font-weight:700;font-size:15px}.restpop small{font-weight:400;font-size:12px;color:var(--muted)}
+      .settings{border:1px solid var(--line);border-radius:12px;padding:4px 12px 10px;margin:8px 0;background:var(--card)}
+      .settings h3{margin-top:8px}
+      .seg{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:8px 0}.seg small{width:100%;color:var(--muted);font-size:12px}
+      .seg button{flex:1;min-height:40px}.seg button[aria-checked=true]{background:#c53131;border-color:#c53131;color:#fff}
+      .done{width:100%;margin-top:4px}
+      .pichead{display:flex;align-items:center;gap:10px}
+      .cardhead .ct{display:block;font-size:inherit;color:inherit;min-width:0}
+      .pic{width:44px;height:44px;border-radius:50%;object-fit:cover;flex:none;background:var(--chip);border:2px solid var(--line)}
+      .cardhead .emo,.emo{display:inline-flex;align-items:center;justify-content:center;font-size:24px;color:inherit}
+      .pic.big{width:52px;height:52px;border-color:#c53131}.emo.big{font-size:28px}
+      .hudtop{align-items:center;gap:10px}.hudtop b{flex:1;text-align:left}.hudtop .pic{font-size:28px;color:inherit}
+      .dur{height:4px;border-radius:2px;background:var(--chip);overflow:hidden;margin:6px 0 0}.dur i{display:block;height:100%;background:#8a6fbf}
+      .conc{border:1px solid #8a6fbf;border-radius:10px;padding:6px 8px;margin:8px 0;background:rgba(138,111,191,.10);font-size:14px}
+      .conc.check{border-width:2px;background:rgba(138,111,191,.20)}
+      .concrow{display:flex;justify-content:space-between;align-items:center;gap:8px}
+      .concrow button.mini{min-height:34px}
+      .concchk{margin-top:6px}.concchk .row{margin:6px 0 0}.concchk .row button{flex:1;min-height:42px}
+      @media (max-width:480px){.abil{grid-template-columns:repeat(3,1fr);gap:6px}.ab i{font-size:20px}.ab b{font-size:12px}.ab span{font-size:13px}}
+      @media (min-width:900px){#panel{left:auto;right:12px;top:12px;bottom:12px;width:440px;max-height:none}
+        .tabs{top:30px}}
+    </style>
+    <button id="wtab" type="button" aria-expanded="false">🐾</button>
+    <button id="ctab" class="tabbtn2" type="button" aria-expanded="false" hidden>🐶</button>
+    <button id="rtab" class="tabbtn2" type="button" aria-expanded="false" hidden>🔥</button>
+    <button id="atab" class="tabbtn2" type="button" aria-expanded="false" hidden>⚔️</button>
+    <div id="panel" hidden role="dialog">
+      <div class="bar"><span id="ttl"></span><span class="barr"><span id="syncdot" hidden>⇅</span><button type="button" id="restbtn">⛺</button><button type="button" id="gear">⚙</button><button type="button" id="close">×</button></span></div>
+      <div id="modes" role="tablist"></div>
+      <div id="guard" hidden></div>
+      <div id="body"></div>
+    </div>
+    <div id="ask" hidden><div class="shade"></div><div class="dlg" role="alertdialog" aria-labelledby="asktitle">
+      <b id="asktitle"></b><p id="askwarn" class="warn"></p><p id="asksub"></p><ul id="asklist"></ul>
+      <div class="dlgbtns"><button type="button" id="askno"></button><button type="button" id="askyes"></button></div></div></div>
+    <div id="toast" hidden role="status"></div>`;
+    const tab = root.getElementById('wtab');
+    const ctab = root.getElementById('ctab');
+    const rtab = root.getElementById('rtab');
+    const atab = root.getElementById('atab');
+    // sichtbare Knöpfe untereinander am Rand stapeln
+    const place = () => {
+      let n = WILD_ONLY ? 0 : 1;
+      for (const b of [tab, ctab, rtab, atab]) { if (b.hidden) continue; b.style.top = 'calc(' + cfg.y + '% + ' + (n * 52) + 'px)'; n++; }
+    };
+    place();
+    WILD.place = place;
+    tab.addEventListener('click', () => wildToggle(undefined, WILD.mode || 'wild'));
+    root.getElementById('modes').addEventListener('click', e => {
+      const b = e.target.closest('[data-mode]');
+      if (!b) return;
+      WILD.restOpen = false; WILD.settings = false;
+      wildToggle(true, b.dataset.mode);
+      root.getElementById('panel').scrollTop = 0;
+    });
+    ctab.addEventListener('click', () => wildToggle(undefined, 'comp'));
+    rtab.addEventListener('click', () => wildToggle(undefined, 'rage'));
+    atab.addEventListener('click', () => wildToggle(undefined, 'atk'));
+    root.getElementById('close').addEventListener('click', () => wildToggle(false));
+    root.getElementById('restbtn').addEventListener('click', () => { WILD.restOpen = !WILD.restOpen; WILD.settings = false; wildRender(); if (WILD.restOpen) root.getElementById('panel').scrollTop = 0; });
+    root.getElementById('gear').addEventListener('click', () => { WILD.settings = !WILD.settings; WILD.restOpen = false; wildRender(); if (WILD.settings) root.getElementById('panel').scrollTop = 0; });
+    // Bild nicht ladbar: Symbol zeigen
+    root.getElementById('body').addEventListener('error', e => {
+      const img = e.target;
+      if (img.tagName !== 'IMG' || !img.dataset.emo) return;
+      const sp = document.createElement('span'); sp.className = img.className + ' emo'; sp.textContent = img.dataset.emo; img.replaceWith(sp);
+    }, true);
+    root.getElementById('body').addEventListener('click', wildClick);
+    root.getElementById('guard').addEventListener('click', wildClick);
+    root.getElementById('askyes').addEventListener('click', () => {
+      const a = root.getElementById('ask');
+      const btn = WILD.pendingSel && root.getElementById('body').querySelector(WILD.pendingSel);
+      if (!btn) { askClose(); return; }
+      a.dataset.ok = '1';
+      btn.click();
+      a.dataset.ok = ''; askClose(); // falls der Knopf nicht bis zur Rückfrage kam
+    });
+    const no = () => { root.getElementById('ask').dataset.ok = ''; askClose(); };
+    root.getElementById('askno').addEventListener('click', no);
+    root.querySelector('#ask .shade').addEventListener('click', no);
+    root.getElementById('toast').addEventListener('click', e => { e.currentTarget.hidden = true; });
+    wildLabels();
+    document.documentElement.appendChild(host);
+  }
+
+  // Panel nur zeigen, wenn der Charakter Tiergestalten oder Begleiter hat
+  async function wildInit() {
+    if (!charId()) return;
+    WILD.lock = lockGet();
+    if (WILD.lock) WILD.keepLocal = true;
+    try {
+      const d = await wildLoad(true);
+      if (!d || !wildModes(d).length) return;
+      buildWild();
+      wildLabels();
+    } catch (e) { /* kein Zugriff: dann eben kein Panel */ }
+  }
+
+  if (!WILD_ONLY) {
+    buildOverlay();
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    rescan();
+  }
+  wildInit();
+})();
