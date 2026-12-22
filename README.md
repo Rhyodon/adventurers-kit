@@ -57,7 +57,7 @@ Nimm **nur eine** der beiden.
 - **Tampermonkey** (Android, Computer) holt neue Versionen von selbst.
 - **Userscripts** (iPhone, iPad) prüft nicht von selbst. Das Kit zeigt dann im Panel **„Neue Version verfügbar“**. Darauf **„Jetzt installieren“** tippen, oder in Safari wie in Schritt 4 das Userscripts-Menü öffnen und nach Updates suchen. Dafür fragt das Kit höchstens alle 12 Stunden die kleine Versionsdatei hier im Repo ab, sonst nichts.
 
-Aktuelle Version: **2.7.0**.
+Aktuelle Version: **2.7.1**.
 
 ## Was es kann
 

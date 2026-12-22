@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Adventurer's Kit for D&D Beyond + German translation
 // @namespace    adventurers-kit-de
-// @version      2.7.0
+// @version      2.7.1
 // @description  Spieltisch-Helfer für D&D-Beyond-Charakterbögen (Tiergestalt, Begleiter, Kampfrausch) und deutsche Übersetzung des Bogens mit Meter und Kilogramm.
 // @description:en  Table helpers for D&D Beyond character sheets (Wild Shape, companions, Rage) plus a German translation of the sheet with metric units.
 // @match        https://www.dndbeyond.com/characters/*

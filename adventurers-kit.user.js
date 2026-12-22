@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Adventurer's Kit for D&D Beyond
 // @namespace    adventurers-kit
-// @version      2.7.0
+// @version      2.7.1
 // @description  Table helpers for D&D Beyond character sheets (2024 rules): Wild Shape panel with merged stat block, HP and spells, companion menu, and a Rage menu for barbarians.
 // @match        https://www.dndbeyond.com/characters/*
 // @match        https://www.dndbeyond.com/profile/*/characters/*
@@ -29,7 +29,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
 
 (function () {
   'use strict';
-  const GM_VERSION = '2.7.0';
+  const GM_VERSION = '2.7.1';
   if (window.__ddbDeLoaded) return;
   window.__ddbDeLoaded = true;
 
@@ -1038,6 +1038,14 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
         expect.push([u('Zauberplätze ' + lv + '. Grad', 'spell slots level ' + lv), d => { const x = (d.spellSlots || [])[lv - 1]; return x ? n0(x.used) : undefined; }, used]);
         done.push(u('Zauberplätze ', 'spell slots ') + u(sl.level + '. Grad', 'level ' + sl.level) + ': ' + used + ' ' + u('verbraucht', 'used'));
       }
+      if (ch.tempIfAtMost) {
+        const cur = d.temporaryHitPoints || 0;
+        if (cur > 0 && cur <= ch.tempIfAtMost) {
+          await ddbPut('life/hp/damage-taken', { removedHitPoints: d.removedHitPoints || 0, temporaryHitPoints: 0 });
+          expect.push([u('temp. TP', 'temp HP'), x => n0(x.temporaryHitPoints), 0]);
+          done.push(u('temp. TP ', 'temp HP ') + cur + ' → 0');
+        } else if (cur > ch.tempIfAtMost) done.push(u('temp. TP ' + cur + ' bleiben (andere Quelle)', 'temp HP ' + cur + ' kept (other source)'));
+      }
       for (const c of (d.creatures || []).filter(c => c.groupId === 13 || c.groupId === 1)) {
         const want = ch.active !== undefined ? c.definition.id === ch.active : (ch.inactive ? false : null);
         if (want === null || !!c.isActive === want) continue;
@@ -1857,6 +1865,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
         sub: q.length ? u('Auf D&D Beyond ändern:', 'Changes on D&D Beyond:') : '', lines: q, yes: u('Verwandeln', 'Transform'), sel: `[data-go="${b.id}"]` })) return;
       st.active = b.id; st.start = Date.now(); st.over = 0; st.heal = 0;
       st.temp = newTemp;
+      st.grant = m.tmp; // gewährte temp. TP der Tiergestalt, fürs Zurückverwandeln
       if (max) st.used = newUsed;
       WILD.view = null; WILD.tab = 'kampf';
       sync = { usedAdd: max ? 1 : 0, tempMin: dr.is2024 ? newTemp : 0, active: b.id };
@@ -1885,7 +1894,14 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
         st.heal = (st.heal || 0) + n - fromOver;
       }
     } else if (t.hasAttribute('data-ok')) { st.over = 0; st.heal = 0; }
-    else if (t.hasAttribute('data-end')) { st.active = null; st.start = 0; st.temp = 0; st.over = 0; st.heal = 0; sync = { inactive: true }; }
+    else if (t.hasAttribute('data-end')) {
+      // Temporäre TP der Tiergestalt enden mit ihr (so am Tisch entschieden; die Regeln 2024 sind hier nicht eindeutig).
+      // Auf D&D Beyond nur löschen, was noch aus der Tiergestalt stammen kann: höhere temp. TP kommen aus einer anderen Quelle.
+      const b = W.forms(d).find(x => x.id === st.active);
+      const grant = st.grant || (b ? W.merge(dr, b).tmp : 0);
+      st.active = null; st.start = 0; st.temp = 0; st.over = 0; st.heal = 0; st.grant = 0;
+      sync = { inactive: true, tempIfAtMost: grant };
+    }
     else if (t.dataset.u === 'short') {
       st.used = Math.max(0, (st.used || 0) - 1); sync = { used: st.used }; WILD.restOpen = false;
       toast({ cls: 'ok', text: u('Kurze Rast: 1 Anwendung Tiergestalt zurück.', 'Short Rest: regained 1 use of Wild Shape.') });
