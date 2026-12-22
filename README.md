@@ -13,7 +13,7 @@ Userscript mit Spieltisch-Helfern für Charakterbögen auf [D&D Beyond](https://
 
 Bitte nur eine der beiden Fassungen gleichzeitig aktiv haben.
 
-**Updates** kommen automatisch über die Erweiterung (Tampermonkey prüft standardmäßig täglich; von Hand: Dashboard → „Nach Updates suchen“). Aktuelle Version: **2.6.0**.
+**Updates:** Tampermonkey holt neue Versionen automatisch (standardmäßig täglich; von Hand: Dashboard → „Nach Updates suchen“). Die App Userscripts auf iPhone/iPad prüft derzeit nicht von selbst; das Kit zeigt deshalb im Panel „Neue Version verfügbar“. Dann in Safari das Userscripts-Symbol antippen und nach Updates suchen oder im Hinweis „Jetzt installieren“ wählen. Dafür fragt das Kit höchstens alle 12 Stunden die kleine Versionsdatei hier im Repo ab, sonst nichts. Aktuelle Version: **2.7.0**.
 
 ## Was es kann
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Adventurer's Kit for D&D Beyond + German translation
 // @namespace    adventurers-kit-de
-// @version      2.6.0
+// @version      2.7.0
 // @description  Spieltisch-Helfer für D&D-Beyond-Charakterbögen (Tiergestalt, Begleiter, Kampfrausch) und deutsche Übersetzung des Bogens mit Meter und Kilogramm.
 // @description:en  Table helpers for D&D Beyond character sheets (Wild Shape, companions, Rage) plus a German translation of the sheet with metric units.
 // @match        https://www.dndbeyond.com/characters/*
@@ -49,7 +49,7 @@ THE SOFTWARE.
 
 (function () {
   'use strict';
-  const GM_VERSION = '2.6.0';
+  const GM_VERSION = '2.7.0';
   if (window.__ddbDeLoaded) return;
   window.__ddbDeLoaded = true;
 
@@ -1103,6 +1103,42 @@ THE SOFTWARE.
     wildRender();
   }
 
+  // ---------- Hinweis auf neue Versionen (nur öffentliche Fassung) ----------
+  // Userscripts auf iPhone/iPad prüft derzeit nicht von selbst auf Updates. Das Kit fragt deshalb höchstens alle
+  // 12 Stunden die kleine .meta.js im öffentlichen Repo ab und zeigt im Panel einen Hinweis, wenn es eine neuere Version gibt.
+  // Die private Fassung hat keine Adresse und fragt nie nach.
+  const UPD = { meta: "https://raw.githubusercontent.com/Rhyodon/adventurers-kit/main/adventurers-kit-de.meta.js", download: "https://raw.githubusercontent.com/Rhyodon/adventurers-kit/main/adventurers-kit-de.user.js", key: 'ddbKitUpdate', every: 12 * 3600 * 1000, ver: null };
+  const verNum = v => String(v || '0').split('.').map(n => parseInt(n, 10) || 0);
+  function verNewer(a, b) {
+    const x = verNum(a), y = verNum(b);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+    return false;
+  }
+  function updState() { try { return JSON.parse(localStorage.getItem(UPD.key) || '{}'); } catch (e) { return {}; } }
+  function updSave(s) { try { localStorage.setItem(UPD.key, JSON.stringify(s)); } catch (e) { /* egal */ } }
+  async function updCheck() {
+    if (!UPD.meta) return;
+    let s = updState();
+    if (!s.at || Date.now() - s.at > UPD.every) {
+      try {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 8000);
+        const r = await fetch(UPD.meta, { cache: 'no-store', credentials: 'omit', signal: ctl.signal });
+        clearTimeout(timer);
+        const m = r.ok && /@version\s+([\d.]+)/.exec(await r.text());
+        s = Object.assign(updState(), { at: Date.now() }, m ? { latest: m[1] } : {});
+        updSave(s);
+      } catch (e) { return; } // offline oder blockiert: beim nächsten Mal wieder
+    }
+    UPD.ver = s.latest && verNewer(s.latest, GM_VERSION) && s.hide !== s.latest ? s.latest : null;
+    if (WILD.root) wildLabels();
+  }
+  function updHtml() {
+    if (!UPD.ver) return '';
+    return `<div class="guard upd"><b>⬆ ${u('Neue Version ' + UPD.ver + ' verfügbar', 'New version ' + UPD.ver + ' available')}</b> <small>(${u('installiert', 'installed')}: ${GM_VERSION})</small>` +
+      `<p>${u('Tampermonkey holt sie meist von selbst (sonst Dashboard → „Nach Updates suchen“). Userscripts auf iPhone/iPad: in Safari das Userscripts-Symbol antippen und dort nach Updates suchen, oder mit dem Knopf neu installieren.', 'Tampermonkey usually fetches it by itself (otherwise Dashboard → “Check for userscript updates”). Userscripts on iPhone/iPad: tap the Userscripts icon in Safari and check for updates there, or reinstall with the button.')}</p>` +
+      `<a class="btn" href="${esc(UPD.download)}" target="_blank" rel="noopener">${u('Jetzt installieren', 'Install now')}</a> <button type="button" data-updhide>${u('Ausblenden', 'Dismiss')}</button></div>`;
+  }
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const tr = s => (cfg.de ? (lookup(s) || convert(s)) : s);
   const ft = n => (cfg.si ? fmt(n * 0.3) + ' m' : n + ' ft.');
@@ -1292,6 +1328,7 @@ THE SOFTWARE.
       const rs = wstate().rage || {};
       wt.classList.toggle('warn', !!(rs.on && rs.reck));
       wt.classList.toggle('lit', !!rs.on);
+      wt.classList.toggle('upd', !!UPD.ver);
       const mb = root.getElementById('modes');
       mb.hidden = modes.length < 2;
       mb.innerHTML = modes.map(([k, ic, l]) => `<button role="tab" data-mode="${k}" class="md-${k}" aria-selected="${WILD.mode === k}"><i>${ic}</i><span>${l}</span></button>`).join('');
@@ -1313,6 +1350,7 @@ THE SOFTWARE.
     const g = root.getElementById('guard');
     const C = WILD.check || { fatal: [], warn: [] };
     let gh = '';
+    gh += updHtml();
     if (WILD.lock) gh += `<div class="guard lock"><b>🔒 ${u('Speichern auf D&amp;D Beyond gesperrt', 'Saving to D&amp;D Beyond locked')}</b><p>${WILD.lock.why}.</p><p>${u('D&amp;D Beyond hat vermutlich etwas an seiner Schnittstelle geändert. Damit keine falschen Werte in den Charakter geschrieben werden, speichert das Kit nur noch im Panel, bis du es wieder freigibst (spätestens nach 24 Stunden). Bitte prüfe die Werte auf dem Bogen und melde das Problem.', 'D&amp;D Beyond has probably changed something in its interface. So that no wrong values are written to the character, the kit only saves in the panel until you unlock it (after 24 hours at the latest). Please check the values on the sheet and report the problem.')}</p><button type="button" data-unlock>${u('Trotzdem wieder freigeben', 'Unlock anyway')}</button></div>`;
     if (C.warn.length && !C.fatal.length) gh += `<div class="guard"><b>⚠ ${u('Daten teilweise unerwartet', 'Some data unexpected')}</b><p>${u('Diese Bereiche sehen anders aus als erwartet, die Werte dort können falsch sein', 'These areas look different than expected, values there may be wrong')}: ${C.warn.map(k => u(...W.CHECKNAME[k])).join(', ')}.</p></div>`;
     g.innerHTML = gh; g.hidden = !gh;
@@ -1678,6 +1716,7 @@ THE SOFTWARE.
     }
     const t = e.target.closest('button');
     if (!t) return;
+    if (t.hasAttribute('data-updhide')) { const s = updState(); s.hide = UPD.ver; updSave(s); UPD.ver = null; wildLabels(); return; }
     if (t.hasAttribute('data-unlock')) {
       lockClear(); WILD.msg = null; WILD.keepLocal = true;
       toast({ cls: 'ok', text: u('Speichern wieder freigegeben. Die nächste Änderung wird wieder geprüft.', 'Saving unlocked again. The next change will be checked again.') });
@@ -2159,6 +2198,11 @@ THE SOFTWARE.
       .guard{border:1px solid #c98a00;background:#fff6dd;color:#4a3500;border-radius:10px;padding:8px 10px;margin-bottom:6px;font-size:13px}
       .guard.lock{border-color:#b3261e;background:#fdecea;color:#5c1410}
       .guard p{margin:4px 0}.guard button{margin-top:4px;padding:6px 10px;border-radius:8px;border:1px solid currentColor;background:transparent;color:inherit;font:inherit}
+      .guard.upd{border-color:#2f6fb3;background:#e8f1fb;color:#0f2f52}
+      .guard a.btn,.guard button{vertical-align:middle;line-height:1.3}
+      .guard a.btn{display:inline-block;margin-top:4px;padding:6px 10px;border-radius:8px;border:1px solid currentColor;color:inherit;text-decoration:none;font:inherit}
+      :host(.dark) .guard.upd{background:#132a40;color:#cfe4fb}
+      #wtab.upd:not(.warn)::after{content:'';position:absolute;top:4px;right:4px;width:9px;height:9px;border-radius:50%;background:#2f8be6;box-shadow:0 0 0 2px #fff}
       :host(.dark) .guard{background:#3a2f12;color:#ffe3a3}:host(.dark) .guard.lock{background:#3d1714;color:#ffc9c3}
       #gear{font-size:20px}#restbtn{font-size:20px}#restbtn[aria-expanded=true]{background:rgba(255,255,255,.25);border-radius:10px}
       .restpop{display:flex;gap:8px;margin:8px 0}
@@ -2258,6 +2302,7 @@ THE SOFTWARE.
       if (!d || !wildModes(d).length) return;
       buildWild();
       wildLabels();
+      updCheck();
     } catch (e) { /* kein Zugriff: dann eben kein Panel */ }
   }
 
