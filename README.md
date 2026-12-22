@@ -6,14 +6,58 @@ Userscript mit Spieltisch-Helfern für Charakterbögen auf [D&D Beyond](https://
 
 ## Installieren
 
-1. Eine Userscript-Erweiterung installieren, z. B. [Tampermonkey](https://www.tampermonkey.net/) (Chrome, Firefox, Edge, Safari) oder auf dem iPhone/iPad [Userscripts](https://apps.apple.com/app/userscripts/id1463298887).
-2. Eine der beiden Fassungen anklicken, die Erweiterung bietet die Installation an:
-   - **Deutsch:** [Adventurer's Kit + German translation](https://raw.githubusercontent.com/Rhyodon/adventurers-kit/main/adventurers-kit-de.user.js) – Helfer und deutsche Übersetzung des Bogens (Meter und Kilogramm umschaltbar)
-   - **Englisch:** [Adventurer's Kit](https://raw.githubusercontent.com/Rhyodon/adventurers-kit/main/adventurers-kit.user.js) – nur die Helfer, der Bogen bleibt englisch
+Du brauchst zwei Dinge: eine **Erweiterung für Userscripts** im Browser und das **Kit** selbst. Das dauert etwa fünf Minuten und muss nur einmal gemacht werden.
 
-Bitte nur eine der beiden Fassungen gleichzeitig aktiv haben.
+### Welche Fassung?
 
-**Updates:** Tampermonkey holt neue Versionen automatisch (standardmäßig täglich; von Hand: Dashboard → „Nach Updates suchen“). Die App Userscripts auf iPhone/iPad prüft derzeit nicht von selbst; das Kit zeigt deshalb im Panel „Neue Version verfügbar“. Dann in Safari das Userscripts-Symbol antippen und nach Updates suchen oder im Hinweis „Jetzt installieren“ wählen. Dafür fragt das Kit höchstens alle 12 Stunden die kleine Versionsdatei hier im Repo ab, sonst nichts. Aktuelle Version: **2.7.0**.
+| Fassung | Für wen | Installations-Link |
+|---|---|---|
+| **Deutsch** | Bogen auf Deutsch, Meter und Kilogramm, dazu alle Helfer | [adventurers-kit-de.user.js](https://raw.githubusercontent.com/Rhyodon/adventurers-kit/main/adventurers-kit-de.user.js) |
+| **Englisch** | Bogen bleibt englisch, nur die Helfer | [adventurers-kit.user.js](https://raw.githubusercontent.com/Rhyodon/adventurers-kit/main/adventurers-kit.user.js) |
+
+Nimm **nur eine** der beiden.
+
+### iPhone und iPad (Safari)
+
+1. Die kostenlose App **[Userscripts](https://apps.apple.com/app/userscripts/id1463298887)** aus dem App Store laden und einmal öffnen.
+2. Die Erweiterung einschalten: **Einstellungen → Apps → Safari → Erweiterungen → Userscripts** → einschalten und bei „Alle Websites“ **Erlauben** wählen. (Bei älterem iOS: Einstellungen → Safari → Erweiterungen.)
+3. In **Safari** den Link deiner Fassung aus der Tabelle oben öffnen. Es erscheint Programmcode, das ist richtig.
+4. In der Adressleiste auf das Symbol links (**AA** oder das Puzzlestück) tippen → **Userscripts** → **Installieren**.
+5. Fertig. Weiter mit [Ausprobieren](#ausprobieren).
+
+### Android (Firefox)
+
+1. **[Firefox](https://play.google.com/store/apps/details?id=org.mozilla.firefox)** aus dem Play Store installieren. Chrome auf Android kann keine Erweiterungen.
+2. In Firefox **Menü (⋮) → Erweiterungen** öffnen, **Tampermonkey** suchen und **hinzufügen**.
+3. In Firefox den Link deiner Fassung aus der Tabelle oben öffnen. Tampermonkey zeigt eine Seite mit dem Kit → **Installieren**.
+4. Fertig. Weiter mit [Ausprobieren](#ausprobieren).
+
+### Computer (Chrome, Edge, Firefox)
+
+1. **Tampermonkey** installieren: [Chrome](https://chromewebstore.google.com/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo) · [Edge](https://microsoftedge.microsoft.com/addons/detail/tampermonkey/iikmkjmpaadaobahmlepeloendndfphd) · [Firefox](https://addons.mozilla.org/firefox/addon/tampermonkey/)
+2. **Nur Chrome und Edge:** Userscripts einmal erlauben. Rechtsklick auf das Tampermonkey-Symbol → **Erweiterung verwalten** → Schalter **„Allow User Scripts“** einschalten (in deutschem Chrome sinngemäß „Nutzerskripts zulassen“). Bei älteren Versionen stattdessen oben rechts auf der Erweiterungsseite den **Entwicklermodus** einschalten.
+3. Den Link deiner Fassung aus der Tabelle oben anklicken. Tampermonkey zeigt eine Seite mit dem Kit → **Installieren**.
+4. Fertig. Weiter mit [Ausprobieren](#ausprobieren).
+
+### Ausprobieren
+
+Öffne einen Charakterbogen auf **dndbeyond.com im Browser** (nicht in der D&D-Beyond-App) und lade die Seite einmal neu.
+
+- Am **linken Rand** erscheint ein Knopf mit Symbol (z. B. 🐾, 🔥, 🎒). Er öffnet die Menüs, die zum Charakter passen. Er fehlt nur, wenn der Charakter nichts hat, wofür es ein Menü gibt.
+- In der deutschen Fassung gibt es darüber den Knopf **DE** mit den Einstellungen zur Übersetzung.
+
+### Klappt nicht?
+
+- **Kein Knopf zu sehen:** Seite neu laden. Läuft der Bogen im Browser und nicht in der App? Bei Chrome/Edge: Ist „Allow User Scripts“ an (Schritt 2)? Auf iPhone/iPad: Darf Userscripts auf dndbeyond.com laufen (Schritt 2)?
+- **Knöpfe doppelt:** Es sind zwei Fassungen oder eine alte Version aktiv. In Tampermonkey bzw. Userscripts alle bis auf eine löschen.
+- **Immer noch nicht:** gern ein [Issue](https://github.com/Rhyodon/adventurers-kit/issues) mit Gerät, Browser und Version.
+
+### Updates
+
+- **Tampermonkey** (Android, Computer) holt neue Versionen von selbst.
+- **Userscripts** (iPhone, iPad) prüft nicht von selbst. Das Kit zeigt dann im Panel **„Neue Version verfügbar“**. Darauf **„Jetzt installieren“** tippen, oder in Safari wie in Schritt 4 das Userscripts-Menü öffnen und nach Updates suchen. Dafür fragt das Kit höchstens alle 12 Stunden die kleine Versionsdatei hier im Repo ab, sonst nichts.
+
+Aktuelle Version: **2.7.0**.
 
 ## Was es kann
 
