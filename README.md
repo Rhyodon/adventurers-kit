@@ -13,7 +13,7 @@ Userscript mit Spieltisch-Helfern für Charakterbögen auf [D&D Beyond](https://
 
 Bitte nur eine der beiden Fassungen gleichzeitig aktiv haben.
 
-**Updates** kommen automatisch über die Erweiterung (Tampermonkey prüft standardmäßig täglich; von Hand: Dashboard → „Nach Updates suchen“). Aktuelle Version: **2.5.1**.
+**Updates** kommen automatisch über die Erweiterung (Tampermonkey prüft standardmäßig täglich; von Hand: Dashboard → „Nach Updates suchen“). Aktuelle Version: **2.6.0**.
 
 ## Was es kann
 
@@ -23,7 +23,9 @@ Ein Knopf am Rand des Bogens öffnet die Menüs, die zum Charakter passen:
 - **Begleiter:** Werte und TP von Begleitern
 - **Kampfrausch** (Barbar): Status, Rücksichtsloser Angriff, Raserei, Ursprüngliches Wissen mit fertigen Werten
 - **Angriffe:** Waffenmeisterungen aller Klassen mit Wirkung und Schaden
-- **Ressourcen:** begrenzte Anwendungen und Zauberplätze, kurze und lange Rast
+- **Ressourcen:** begrenzte Anwendungen, Zauberplätze und Paktmagie, kurze und lange Rast
+
+In der deutschen Fassung lassen sich im DE-Menü außerdem Übersetzungslücken sammeln und als Datei herunterladen, gern als [Issue](https://github.com/Rhyodon/adventurers-kit/issues) einreichen.
 
 ## Mit D&D Beyond synchronisieren (optional)
 
@@ -38,7 +40,7 @@ Bitte über [Issues](https://github.com/Rhyodon/adventurers-kit/issues), am best
 ## Lizenz und Quellen
 
 - Code: GNU General Public License v3.0, siehe [LICENSE](LICENSE).
-- Das deutsche Wörterbuch ist eine überarbeitete und erweiterte Fassung der Datei de-de.json aus [D&D Beyond Kit](https://github.com/TaylorHo/dnd-beyond-kit) (GPL-3.0).
+- Das deutsche Wörterbuch ist eine überarbeitete und erweiterte Fassung der Datei de-de.json aus [D&D Beyond Kit](https://github.com/TaylorHo/dnd-beyond-kit) von Taylor Hoffmann (MIT-Lizenz, der Lizenztext steht im deutschen Skript).
 - Zaubertexte aus dem System Reference Document 5.1 und 5.2.1 von Wizards of the Coast, lizenziert unter [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 Dieses Repo enthält nur die fertigen Skripte. Sie werden aus einem separaten Quell-Repo gebaut und hier veröffentlicht.

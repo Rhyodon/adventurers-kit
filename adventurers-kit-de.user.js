@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Adventurer's Kit for D&D Beyond + German translation
 // @namespace    adventurers-kit-de
-// @version      2.5.1
+// @version      2.6.0
 // @description  Spieltisch-Helfer für D&D-Beyond-Charakterbögen (Tiergestalt, Begleiter, Kampfrausch) und deutsche Übersetzung des Bogens mit Meter und Kilogramm.
 // @description:en  Table helpers for D&D Beyond character sheets (Wild Shape, companions, Rage) plus a German translation of the sheet with metric units.
 // @match        https://www.dndbeyond.com/characters/*
@@ -49,6 +49,7 @@ THE SOFTWARE.
 
 (function () {
   'use strict';
+  const GM_VERSION = '2.6.0';
   if (window.__ddbDeLoaded) return;
   window.__ddbDeLoaded = true;
 
@@ -92,7 +93,7 @@ THE SOFTWARE.
   // In der englischen Fassung (nur Wild Shape, ohne Übersetzung) ist WILD_ONLY true.
   const WILD_ONLY = /*__WILD_ONLY__*/false;
   const KEY = WILD_ONLY ? 'ddbWildSettings' : 'ddbDeSettings';
-  const cfg = WILD_ONLY ? { de: false, si: false, house: true, sync: false, theme: 'auto', y: 45 } : { de: true, si: true, clean: true, short: false, house: true, sync: false, theme: 'auto', y: 45 };
+  const cfg = WILD_ONLY ? { de: false, si: false, house: true, sync: false, theme: 'auto', y: 45 } : { de: true, si: true, clean: true, short: false, gaps: false, house: true, sync: false, theme: 'auto', y: 45 };
   try { Object.assign(cfg, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) { /* Standardwerte */ }
   if (WILD_ONLY) cfg.de = false;
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(cfg)); } catch (e) { /* egal */ } };
@@ -206,6 +207,7 @@ THE SOFTWARE.
       return METRIC_DE[m[1]] + (rest ? rest[0] + phrase(rest.slice(1)) : '');
     }
     if (DBG) DBG.miss.push(p);
+    if (GAP.cur) GAP.cur.push(p);
     return p;
   }
 
@@ -251,6 +253,7 @@ THE SOFTWARE.
       let whole = lookup(t);
       // ganze Sätze aus dem Wörterbuch nennen Fuß: bei metrischer Anzeige in Meter umrechnen
       if (whole !== null && cfg.si) whole = whole.replace(/(\d+)(\s|-)Fuß/g, (_, n, g) => fmt(+n * 0.3) + g + 'Meter');
+      if (whole !== null && GAP.cur) GAP.cur.whole = true;
       if (whole !== null) return /^\s*/.exec(t)[0] + whole + /\s*$/.exec(t)[0];
     }
     if (cfg.de) t = abbreviations(t).replace(/\breach(?=\s+\d)/g, () => keep('Reichweite'));
@@ -312,7 +315,9 @@ THE SOFTWARE.
     if (!/[A-Za-z\d]/.test(orig)) return;
     context = parent.closest('[class*="spell-name"]') ? 'spell'
       : parent.closest('[class*="character-summary"],[class*="__race"],[class*="__species"]') ? 'species' : '';
+    gapStart();
     const out = wanted(node, orig);
+    gapEnd(orig, parent);
     context = '';
     seen.set(node, orig);
     let shown = out;
@@ -476,6 +481,10 @@ THE SOFTWARE.
       label{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;font-size:15px}
       input{width:22px;height:22px;margin:0;accent-color:#e0463c}
       button:focus-visible,input:focus-visible{outline:2px solid #fff;outline-offset:2px}
+      #gaps{border-top:1px solid #444;padding:6px 0 4px;font-size:13px;color:#ccc}
+      #gaps[hidden]{display:none}
+      #gaps .row{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+      #gaps button{flex:1;min-height:36px;padding:4px 8px;border:1px solid #777;border-radius:8px;background:#2b3237;color:#fff;font-size:13px;cursor:pointer}
     </style>
     <button id="tab" type="button" aria-expanded="false" aria-label="Deutsch-Overlay"></button>
     <div id="box" hidden>
@@ -483,6 +492,9 @@ THE SOFTWARE.
       <label>Meter und Kilogramm<input type="checkbox" data-k="si"></label>
       <label>Attribute als Kürzel (GES)<input type="checkbox" data-k="short"></label>
       <label>Fußzeile ausblenden<input type="checkbox" data-k="clean"></label>
+      <label>Übersetzungslücken sammeln<input type="checkbox" data-k="gaps"></label>
+      <div id="gaps" hidden><span id="gapn"></span>
+        <div class="row"><button type="button" id="gapdl">Herunterladen</button><button type="button" id="gapcp">Kopieren</button><button type="button" id="gapclr">Leeren</button></div></div>
     </div>`;
     const tab = root.getElementById('tab');
     const box = root.getElementById('box');
@@ -494,8 +506,35 @@ THE SOFTWARE.
     };
     root.querySelectorAll('input').forEach(i => {
       i.checked = cfg[i.dataset.k];
-      i.addEventListener('change', () => { cfg[i.dataset.k] = i.checked; save(); place(); rescan(); if (WILD.open) wildRender(); });
+      i.addEventListener('change', () => { cfg[i.dataset.k] = i.checked; save(); place(); if (i.dataset.k === 'gaps') { GAP.now.clear(); gapUi(); } rescan(); if (WILD.open) wildRender(); });
     });
+    // Übersetzungslücken: Zähler und Ausgabe; die Daten bleiben im Browser, bis man sie herunterlädt oder kopiert
+    const gapUi = () => {
+      const n = gapCount();
+      root.getElementById('gaps').hidden = !cfg.gaps && !n;
+      root.getElementById('gapn').textContent = n === 1 ? '1 Text mit Lücken gesammelt' : n + ' Texte mit Lücken gesammelt';
+      const clr = root.getElementById('gapclr'); clr.textContent = 'Leeren'; clr.dataset.sure = '';
+    };
+    GAP.onChange = gapUi;
+    root.getElementById('gapdl').addEventListener('click', () => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([gapExport()], { type: 'application/json' }));
+      a.download = 'uebersetzungsluecken-' + new Date().toISOString().slice(0, 10) + '.json';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    });
+    root.getElementById('gapcp').addEventListener('click', e => {
+      const b = e.currentTarget;
+      Promise.resolve(navigator.clipboard && navigator.clipboard.writeText(gapExport()))
+        .then(() => { b.textContent = 'Kopiert ✓'; }, () => { b.textContent = 'Geht nicht'; })
+        .finally(() => setTimeout(() => { b.textContent = 'Kopieren'; }, 2000));
+    });
+    root.getElementById('gapclr').addEventListener('click', e => {
+      const b = e.currentTarget;
+      if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = 'Wirklich leeren?'; return; } // zweimal tippen statt Dialog
+      gapClear();
+    });
+    gapUi();
     const open = v => { box.hidden = !v; tab.setAttribute('aria-expanded', String(v)); };
     let start = null, moved = false;
     tab.addEventListener('pointerdown', e => { start = e.clientY; moved = false; tab.setPointerCapture(e.pointerId); });
@@ -518,6 +557,55 @@ THE SOFTWARE.
     document.head.appendChild(css);
   }
 
+  // ---------- Übersetzungslücken sammeln (Schalter im DE-Menü; bleibt im Browser, bis man es herunterlädt) ----------
+  // Erfasst Texte, in denen Wörter ohne Übersetzung übrig bleiben, und längere Sätze, die nur Stück für Stück
+  // übersetzt wurden (kein ganzer Satz im Wörterbuch). Gleiche Zerlegung wie die Übersetzung selbst.
+  const GAPKEY = 'ddbDeLuecken';
+  const GAPMAX = 3000; // Einträge höchstens, damit der Speicher nicht vollläuft
+  const GAP = { cur: null, data: null, timer: 0, now: new Set(), onChange: null };
+  function gapData() {
+    if (!GAP.data) { try { GAP.data = JSON.parse(localStorage.getItem(GAPKEY) || '{}'); } catch (e) { GAP.data = {}; } }
+    return GAP.data;
+  }
+  function gapCount() { return Object.keys(gapData()).length; }
+  function gapSave() {
+    clearTimeout(GAP.timer);
+    GAP.timer = setTimeout(() => {
+      try { localStorage.setItem(GAPKEY, JSON.stringify(GAP.data)); } catch (e) { /* Speicher voll: dann eben nicht */ }
+      if (GAP.onChange) GAP.onChange();
+    }, 800);
+  }
+  function gapClear() { GAP.data = {}; GAP.now.clear(); try { localStorage.removeItem(GAPKEY); } catch (e) { /* egal */ } if (GAP.onChange) GAP.onChange(); }
+  const gapStart = () => { GAP.cur = cfg.gaps && cfg.de ? [] : null; };
+  function gapWhere(el) {
+    const c = el && el.closest('[class*="ct-"],[class*="ddbc-"]');
+    const m = c && /\b((?:ct|ddbc)-[a-z0-9-]+?)(?:__|--|\s|$)/.exec(c.className && c.className.baseVal !== undefined ? c.className.baseVal : c.className);
+    return m ? m[1] : '';
+  }
+  function gapEnd(orig, el) {
+    const cur = GAP.cur;
+    GAP.cur = null;
+    if (!cur) return;
+    const text = orig.replace(/\s+/g, ' ').trim();
+    const piece = !cur.whole && (text.match(/[A-Za-z]+/g) || []).length >= 6;
+    if (!cur.length && !piece) return;
+    const d = gapData();
+    let e = d[text];
+    if (!e) {
+      if (Object.keys(d).length >= GAPMAX) return;
+      e = d[text] = { n: 0, miss: [], where: gapWhere(el) };
+    }
+    if (!GAP.now.has(text)) { GAP.now.add(text); e.n++; } // je Seitenaufruf einmal zählen
+    for (const p of cur) if (!e.miss.includes(p)) e.miss.push(p);
+    if (piece) e.piece = 1;
+    gapSave();
+  }
+  function gapExport() {
+    const d = gapData();
+    const list = Object.keys(d).map(t => ({ text: t, fehlt: d[t].miss, stueckweise: !!d[t].piece, anzahl: d[t].n, wo: d[t].where }))
+      .sort((a, b) => b.anzahl - a.anzahl || a.text.localeCompare(b.text));
+    return JSON.stringify({ kit: 'adventurers-kit-de', version: GM_VERSION, stand: new Date().toISOString(), eintraege: list }, null, 1);
+  }
   // ---------- Tiergestalt: Berechnung (Regeln 2024, Spielerhandbuch S. 70f. und Zirkel des Mondes) ----------
   const W = {
     ABIL: ['strength', 'dexterity', 'constitution', 'intelligence', 'wisdom', 'charisma'],
