@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Adventurer's Kit for D&D Beyond
 // @namespace    adventurers-kit
-// @version      2.5.0
+// @version      2.5.1
 // @description  Table helpers for D&D Beyond character sheets (2024 rules): Wild Shape panel with merged stat block, HP and spells, companion menu, and a Rage menu for barbarians.
 // @match        https://www.dndbeyond.com/characters/*
 // @match        https://www.dndbeyond.com/profile/*/characters/*
@@ -32,7 +32,9 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
   if (window.__ddbDeLoaded) return;
   window.__ddbDeLoaded = true;
 
-  const DICT_RAW = {};
+  // Wörterbuch als JSON-Text: Schlüssel sind schon beim Bauen normalisiert (wie norm() in 02-woerterbuch),
+  // JSON.parse liest das deutlich schneller ein als ein großes Objekt im Code.
+  const DICT_JSON = '{}';
 
   // Glossar aus dem Modul ddb_de (-). Hat Vorrang vor dem Wörterbuch.
   const GLOSSAR = {};
@@ -59,8 +61,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
 
   // ---------- Wörterbuch ----------
   const norm = s => s.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
-  const dict = new Map();
-  for (const k of Object.keys(DICT_RAW)) dict.set(norm(k), DICT_RAW[k]);
+  const dict = new Map(Object.entries(JSON.parse(DICT_JSON)));
   const own = new Map();    // eigene Begriffe ohne Zauber
   const spells = new Map();
   const species = new Map();

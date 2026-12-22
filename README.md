@@ -13,7 +13,7 @@ Userscript mit Spieltisch-Helfern für Charakterbögen auf [D&D Beyond](https://
 
 Bitte nur eine der beiden Fassungen gleichzeitig aktiv haben.
 
-**Updates** kommen automatisch über die Erweiterung (Tampermonkey prüft standardmäßig täglich; von Hand: Dashboard → „Nach Updates suchen“). Aktuelle Version: **2.5.0**.
+**Updates** kommen automatisch über die Erweiterung (Tampermonkey prüft standardmäßig täglich; von Hand: Dashboard → „Nach Updates suchen“). Aktuelle Version: **2.5.1**.
 
 ## Was es kann
 
