@@ -57,7 +57,7 @@ Nimm **nur eine** der beiden.
 - **Tampermonkey** (Android, Computer) holt neue Versionen von selbst.
 - **Userscripts** (iPhone, iPad) prüft nicht von selbst. Das Kit zeigt dann im Panel **„Neue Version verfügbar“**. Darauf **„Jetzt installieren“** tippen, oder in Safari wie in Schritt 4 das Userscripts-Menü öffnen und nach Updates suchen. Dafür fragt das Kit höchstens alle 12 Stunden die kleine Versionsdatei hier im Repo ab, sonst nichts.
 
-Aktuelle Version: **2.7.1**.
+Aktuelle Version: **2.8.0**.
 
 ## Was es kann
 
@@ -66,8 +66,9 @@ Ein Knopf am Rand des Bogens öffnet die Menüs, die zum Charakter passen:
 - **Tiergestalt** (Druide): Gestalt wählen, zusammengeführte Werte, temporäre TP, Schaden und Heilung, Konzentrationswurf, Zauber des Mondzirkels
 - **Begleiter:** Werte und TP von Begleitern
 - **Kampfrausch** (Barbar): Status, Rücksichtsloser Angriff, Raserei, Ursprüngliches Wissen mit fertigen Werten
+- **Kleriker:** Göttliche Macht mit fertigen Werten, Zauber nach Heilung, Schaden, Unterstützung mit Werten je Grad (inklusive Jünger des Lebens)
 - **Angriffe:** Waffenmeisterungen aller Klassen mit Wirkung und Schaden
-- **Ressourcen:** begrenzte Anwendungen, Zauberplätze und Paktmagie, kurze und lange Rast
+- **Ressourcen:** begrenzte Anwendungen, Zauberplätze, Paktmagie und freie Zauber aus Talenten, kurze und lange Rast
 
 In der deutschen Fassung lassen sich im DE-Menü außerdem Übersetzungslücken sammeln und als Datei herunterladen, gern als [Issue](https://github.com/Rhyodon/adventurers-kit/issues) einreichen.
 
