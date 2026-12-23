@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Adventurer's Kit for D&D Beyond
 // @namespace    adventurers-kit
-// @version      2.8.0
+// @version      2.9.0
 // @description  Table helpers for D&D Beyond character sheets (2024 rules): Wild Shape panel with merged stat block, HP and spells, companion menu, and a Rage menu for barbarians.
 // @match        https://www.dndbeyond.com/characters/*
 // @match        https://www.dndbeyond.com/profile/*/characters/*
@@ -29,7 +29,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
 
 (function () {
   'use strict';
-  const GM_VERSION = '2.8.0';
+  const GM_VERSION = '2.9.0';
   if (window.__ddbDeLoaded) return;
   window.__ddbDeLoaded = true;
 
@@ -917,7 +917,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
   };
 
   // Zauber eines Charakters: vorbereitete und immer vorbereitete Klassenzauber, Zaubertricks, Zauber aus Talenten, Volk, Gegenständen
-  W.spellList = function (d, extra) {
+  W.spellList = function (d, extra, withUnprepared) {
     const out = [], seen = new Set();
     const add = (s, src) => {
       if (!s || !s.definition) return;
@@ -928,7 +928,9 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     for (const c of d.classSpells || []) for (const s of c.spells || []) if (s.prepared || s.alwaysPrepared || !s.definition.level) add(s, 'class');
     for (const s of extra || []) add(Object.assign({ alwaysPrepared: true, usesSpellSlot: true }, s), 'domain');
     for (const [grp, list] of Object.entries(d.spells || {})) for (const s of list || []) add(s, grp);
-    return out.sort((a, b) => a.definition.level - b.definition.level || a.definition.name.localeCompare(b.definition.name));
+    // Bekannte, aber nicht vorbereitete Zauber am Ende, gekennzeichnet
+    if (withUnprepared) for (const c of d.classSpells || []) for (const s of c.spells || []) if (s.definition && s.definition.level && !s.prepared && !s.alwaysPrepared) add(Object.assign({ unprep: true }, s), 'class');
+    return out.sort((a, b) => (a.unprep ? 1 : 0) - (b.unprep ? 1 : 0) || a.definition.level - b.definition.level || a.definition.name.localeCompare(b.definition.name));
   };
   // Freie Zauber (z. B. aus Talenten): begrenzte Anwendungen ohne Zauberplatz
   W.freeSpells = function (d) {
@@ -986,6 +988,42 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     }
     return res;
   };
+  // ---------- Paladin (Regeln 2024) ----------
+  W.SMITE = { id: 2618833, name: 'Divine Smite', level: 1, concentration: false, scaleType: 'spellscale', tags: [], activation: { activationType: 3, activationTime: 1 },
+    range: { origin: 'Self' }, duration: { durationInterval: 0, durationType: 'Instantaneous' },
+    modifiers: [{ type: 'damage', subType: 'radiant', die: { diceCount: 2, diceValue: 8 }, atHigherLevels: { higherLevelDefinitions: [{ level: 1, dice: { diceCount: 1, diceValue: 8 } }] } }] };
+  W.paladin = function (d) {
+    const c = (d.classes || []).find(x => /paladin/i.test(x.definition.name));
+    if (!c) return null;
+    const B = W.basics(d);
+    const lvl = c.level, cha = B.mods[5];
+    const sub = (c.subclassDefinition || {}).name || '';
+    const res = W.resources(d);
+    const loh = res.find(r => /^lay on hands/i.test(r.name)) || null;
+    // Göttliche Macht des Paladins (bei Kleriker/Paladin teilen sich beide den Eintrag nicht sicher: nur ab Paladin 3)
+    const cd = lvl >= 3 ? res.find(r => /^channel divinity$/i.test(r.name)) || null : null;
+    // Göttlicher Schlag: bekannt/vorbereitet aus den Klassenzaubern, ab Stufe 2 immer vorbereitet (Paladins Schlag)
+    let smite = null;
+    for (const cs of d.classSpells || []) for (const s of cs.spells || []) if (s.definition && /^divine smite$/i.test(s.definition.name)) smite = s;
+    const prepared = lvl >= 2 || !!(smite && (smite.prepared || smite.alwaysPrepared));
+    const opts = [];
+    for (const list of Object.values(d.actions || {})) for (const a of list || []) {
+      const m = a && /^channel divinity:\s*(.+)$/i.exec(a.name || '');
+      if (m && !opts.includes(m[1].trim())) opts.push(m[1].trim());
+    }
+    if (lvl >= 3 && !opts.some(o => /divine sense/i.test(o))) opts.unshift('Divine Sense');
+    if (lvl >= 9 && !opts.some(o => /abjure foes/i.test(o))) opts.push('Abjure Foes');
+    const barb = (d.classes || []).some(x => /barbarian/i.test(x.definition.name));
+    return {
+      level: lvl, sub, cha, pb: B.pb, dc: 8 + B.pb + cha, atk: B.pb + cha, loh, cd, opts, barb,
+      smiteDef: smite ? smite.definition : (lvl >= 2 ? W.SMITE : null), smiteKnown: !!smite || lvl >= 2, smitePrepared: prepared,
+      freeSmite: lvl >= 2, // einmal pro langer Rast ohne Zauberplatz
+      radiant: lvl >= 11, // Gleißende Schläge: +1W8 gleißend bei Nahkampfwaffen-Treffern
+      aura: lvl >= 6 ? { bonus: Math.max(1, cha), radius: lvl >= 18 ? 30 : 10 } : null,
+      courage: lvl >= 10,
+      devotion: /devotion/i.test(sub)
+    };
+  };
   // ---------- Tiergestalt: Panel ----------
   const WILD = { data: null, loaded: 0, host: null, root: null, open: false, timer: 0, view: null, lock: null, check: null };
   const charId = () => (/\/characters\/(\d+)/.exec(location.pathname) || [])[1];
@@ -1038,7 +1076,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
 
   // Immer vorbereitete Zauber der Kleriker-Domäne (stehen nicht in den Charakterdaten)
   async function domainSpellsLoad(d, token) {
-    const cls = (d.classes || []).find(c => /cleric/i.test(c.definition.name));
+    const cls = (d.classes || []).find(c => /cleric/i.test(c.definition.name) && c.subclassDefinition) || (d.classes || []).find(c => /paladin/i.test(c.definition.name) && c.subclassDefinition);
     const sub = cls && cls.subclassDefinition;
     if (!sub || !sub.id) { WILD.dom = null; return; }
     const key = sub.id + ':' + cls.level;
@@ -1381,6 +1419,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     if (comp.length) m.push(['comp', W.emoji(comp[0].definition.name) === '🐾' ? '🐶' : W.emoji(comp[0].definition.name), u('Begleiter', 'Companion')]);
     if (W.barb(d)) m.push(['rage', '🔥', u('Rausch', 'Rage')]);
     if (W.cleric(d)) m.push(['cler', '⛪', u('Kleriker', 'Cleric')]);
+    if (W.paladin(d)) m.push(['pal', '⚜️', u('Paladin', 'Paladin')]);
     if (W.masteries(d).length) m.push(['atk', '⚔️', u('Angriffe', 'Attacks')]);
     if (W.resources(d).length || W.slotsMax(d).length || W.pact(d) || W.freeSpells(d).length) m.push(['res', '🎒', u('Ressourcen', 'Resources')]);
     return m;
@@ -1393,7 +1432,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     const tr2 = u('Kampfrausch', 'Rage');
     const ta = u('Angriffe', 'Attacks');
     const tres = u('Ressourcen', 'Resources');
-    root.getElementById('ttl').textContent = WILD.mode === 'comp' ? tc : WILD.mode === 'rage' ? tr2 : WILD.mode === 'atk' ? ta : WILD.mode === 'res' ? tres : WILD.mode === 'cler' ? u('Kleriker', 'Cleric') : t;
+    root.getElementById('ttl').textContent = WILD.mode === 'comp' ? tc : WILD.mode === 'rage' ? tr2 : WILD.mode === 'atk' ? ta : WILD.mode === 'res' ? tres : WILD.mode === 'cler' ? u('Kleriker', 'Cleric') : WILD.mode === 'pal' ? u('Paladin', 'Paladin') : t;
     const at = root.getElementById('atab');
     at.setAttribute('aria-label', ta + ' / ' + u('Waffenmeisterung', 'Weapon Mastery')); at.title = at.getAttribute('aria-label');
     const rt = root.getElementById('rtab');
@@ -1742,6 +1781,57 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     return [W.dice(r.dice.join(' + '))].filter(Boolean).concat(r.parts.map(([v, k]) => v + ' ' + name[k])).join(' + ');
   }
 
+  // Zauber nach Heilung, Schaden, Unterstützung und Weiteres (Kleriker, Paladin); o: { abil: Zauberattribut 1–6, life, potent }
+  function spellSection(d, st, o) {
+    const B = W.basics(d);
+    const all = W.spellList(d, WILD.dom, true);
+    WILD.clSpells = all;
+    const maxSlot = W.slotsMax(d).length;
+    const by = k => all.filter(s => W.spellCat(s.definition) === k);
+    // gewählter Reiter, sonst der erste mit Zaubern
+    const tab = WILD.clTab && by(WILD.clTab).length ? WILD.clTab : (CL_TABS.find(([k]) => by(k).length) || CL_TABS[0])[0];
+    let h = `<h3>📖 ${u('Zauber', 'Spells')}</h3>${slotsHtml(d, st)}
+      <div class="tabs cltabs" role="tablist">${CL_TABS.map(([k, ic, l]) => `<button role="tab" data-cltab="${k}" aria-selected="${tab === k}">${ic} ${u(l[0], l[1])} <small>${by(k).length}</small></button>`).join('')}</div>`;
+    const list = by(tab);
+    if (!list.length) h += `<p class="muted">${u('Keine Zauber in dieser Gruppe.', 'No spells in this group.')}</p>`;
+    for (const sp of list) {
+      const def = sp.definition, id = 's' + (def.id || def.name), open = WILD.spView === id;
+      const abil = sp.spellCastingAbilityId || o.abil;
+      const am = B.mods[abil - 1], dc = 8 + B.pb + am, atk = B.pb + am;
+      const free = sp.limitedUse && !sp.usesSpellSlot;
+      const ctx = { mod: am, level: (d.classes || []).reduce((a, c) => a + c.level, 0), life: o.life && W.spellCat(def) === 'heal', potent: o.potent, slot: !free };
+      const lv = def.level ? u(def.level + '. Grad', 'Level ' + def.level) : u('Zaubertrick', 'Cantrip');
+      const hit = def.requiresSavingThrow && def.saveDcAbilityId ? W.abil()[def.saveDcAbilityId - 1] + '-' + u('RW', 'save') + ' ' + u('SG ', 'DC ') + dc : def.requiresAttackRoll ? u('Angriff ', 'Attack ') + W.sign(atk) : '';
+      const flags = [def.concentration ? u('K', 'C') : '', def.ritual ? u('R', 'R') : '', (def.activation || {}).activationType === 3 ? u('Bonusaktion', 'Bonus Action') : (def.activation || {}).activationType === 4 ? u('Reaktion', 'Reaction') : ''].filter(Boolean);
+      const base = W.spellCalc(def, def.level || 0, ctx);
+      const val = base.map(r => `<b>${calcText(r)}</b>${r.heal ? '' : ' ' + W.dmgType(r.type)}`).join(' + ');
+      let body = '';
+      if (open) {
+        const grades = def.level && !free ? Array.from({ length: Math.max(0, maxSlot - def.level + 1) }, (_, i) => def.level + i) : [];
+        const rows = grades.length ? grades.map(L => {
+          const rs = W.spellCalc(def, L, ctx), n = W.slotsMax(d)[L - 1] || 0, left = n - Math.min(n, slotUsed(d, st, L));
+          return `<div class="grade"><button data-cast="${L}" data-spid="${esc(id)}" ${left ? '' : 'disabled'}>${u(L + '. Grad', 'Level ' + L)} <small>(${left})</small></button>
+            <span>${rs.length ? rs.map(r => `<b>${calcText(r)}</b> <small>Ø ${Math.floor(r.avg)}</small>`).join(' + ') : u('wirken', 'cast')}</span></div>`;
+        }).join('') : '';
+        const parts = base.filter(r => r.parts.length || r.dice.length).map(r => calcParts(r, W.abil()[abil - 1])).join(' · ');
+        body = `<div class="sheet"><p class="meta">${spellMeta(def).join(' · ')}</p>${rows ? `<div class="grades">${rows}</div>` : ''}
+          ${parts ? `<p class="hint">${u('Zusammengesetzt', 'Made up of')} (${lv}): ${parts}${ctx.life && def.level && (def.duration || {}).durationType !== 'Instantaneous' && base.some(r => r.heal && r.dice.length) ? '. ' + u(`Jünger des Lebens: +${2 + def.level} (2 + Grad) nur bei der Heilung in dem Zug, in dem du den Zauber wirkst.`, `Disciple of Life: +${2 + def.level} (2 + level) only for healing on the turn you cast the spell.`) : ''}${ctx.life && def.level && (def.duration || {}).durationType === 'Instantaneous' && base.some(r => r.heal && r.dice.length) ? '. ' + u('Jünger des Lebens gilt für jede geheilte Kreatur, aber nur in dem Zug, in dem du den Zauber wirkst.', 'Disciple of Life applies to each creature healed, but only on the turn you cast the spell.') : ''}</p>` : ''}
+          ${def.description ? `<div class="rt">${richText(def.description)}</div>` : ''}</div>`;
+      }
+      let freeH = '';
+      if (free) {
+        const f = W.freeSpells(d).find(x => x.id === 'f' + (def.id || def.name));
+        if (f) {
+          const left = f.max - freeUsed(f, st);
+          freeH = `<span class="free">${u('frei', 'free')} ${Array.from({ length: f.max }, (_, i) => `<button class="pip respip${i < left ? ' on' : ''}" data-fsp="${esc(f.id)}" data-rd="${i < left ? 1 : -1}" aria-label="${i < left ? u('verbrauchen', 'spend') : u('zurück', 'regain')}"><i></i></button>`).join('')}</span>`;
+        }
+      }
+      h += `<div class="card spell clspell${sp.unprep ? ' unprep' : ''}"><button class="cardhead" data-sp="${esc(id)}" aria-expanded="${open}"><b>${esc(tr(def.name))}</b>
+        <span>${[lv, hit].concat(flags, sp.unprep ? [u('nicht vorbereitet', 'not prepared')] : []).filter(Boolean).join(' · ')}</span>${val ? `<span class="clval">${val}${def.level && base.length && !free ? ` <small>(${u('mit ' + def.level + '. Grad', 'at level ' + def.level)})</small>` : ''}</span>` : ''}</button>${freeH}${body}</div>`;
+    }
+    return h;
+  }
+
   function clerRender(d, st) {
     const C = W.cleric(d);
     const B = W.basics(d);
@@ -1785,53 +1875,73 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     if (C.potent) h += `<p class="note">✨ ${u('Machtvolles Zaubern', 'Potent Spellcasting')}: ${u('Weisheit', 'Wisdom')} (+${C.wis}) ${u('ist beim Schaden der Zaubertricks schon eingerechnet.', 'is already added to cantrip damage.')}</p>`;
     if (C.intervention) h += `<p class="note">🙏 ${u('Göttliches Eingreifen: einmal pro langer Rast einen Klerikerzauber bis Grad 5 ohne Zauberplatz wirken.', 'Divine Intervention: once per Long Rest, cast a Cleric spell of level 5 or lower without a spell slot.')}</p>`;
 
-    // Zauber nach Kategorien
-    const all = W.spellList(d, WILD.dom);
-    WILD.clSpells = all;
-    const maxSlot = W.slotsMax(d).length;
-    const tab = WILD.clTab || 'heal';
-    const by = k => all.filter(s => W.spellCat(s.definition) === k);
-    h += `<h3>📖 ${u('Zauber', 'Spells')}</h3>${slotsHtml(d, st)}
-      <div class="tabs cltabs" role="tablist">${CL_TABS.map(([k, ic, l]) => `<button role="tab" data-cltab="${k}" aria-selected="${tab === k}">${ic} ${u(l[0], l[1])} <small>${by(k).length}</small></button>`).join('')}</div>`;
-    const list = by(tab);
-    if (!list.length) h += `<p class="muted">${u('Keine Zauber in dieser Gruppe.', 'No spells in this group.')}</p>`;
-    for (const sp of list) {
-      const def = sp.definition, id = 's' + (def.id || def.name), open = WILD.spView === id;
-      const abil = sp.spellCastingAbilityId || 5;
-      const am = B.mods[abil - 1], dc = 8 + B.pb + am, atk = B.pb + am;
-      const free = sp.limitedUse && !sp.usesSpellSlot;
-      const ctx = { mod: am, level: (d.classes || []).reduce((a, c) => a + c.level, 0), life: C.life && W.spellCat(def) === 'heal', potent: C.potent, slot: !free };
-      const lv = def.level ? u(def.level + '. Grad', 'Level ' + def.level) : u('Zaubertrick', 'Cantrip');
-      const hit = def.requiresSavingThrow && def.saveDcAbilityId ? W.abil()[def.saveDcAbilityId - 1] + '-' + u('RW', 'save') + ' ' + u('SG ', 'DC ') + dc : def.requiresAttackRoll ? u('Angriff ', 'Attack ') + W.sign(atk) : '';
-      const flags = [def.concentration ? u('K', 'C') : '', def.ritual ? u('R', 'R') : '', (def.activation || {}).activationType === 3 ? u('Bonusaktion', 'Bonus Action') : (def.activation || {}).activationType === 4 ? u('Reaktion', 'Reaction') : ''].filter(Boolean);
-      const base = W.spellCalc(def, def.level || 0, ctx);
-      const val = base.map(r => `<b>${calcText(r)}</b>${r.heal ? '' : ' ' + W.dmgType(r.type)}`).join(' + ');
-      let body = '';
-      if (open) {
-        const grades = def.level && !free ? Array.from({ length: Math.max(0, maxSlot - def.level + 1) }, (_, i) => def.level + i) : [];
-        const rows = grades.length ? grades.map(L => {
-          const rs = W.spellCalc(def, L, ctx), n = W.slotsMax(d)[L - 1] || 0, left = n - Math.min(n, slotUsed(d, st, L));
-          return `<div class="grade"><button data-cast="${L}" data-spid="${esc(id)}" ${left ? '' : 'disabled'}>${u(L + '. Grad', 'Level ' + L)} <small>(${left})</small></button>
-            <span>${rs.length ? rs.map(r => `<b>${calcText(r)}</b> <small>Ø ${Math.floor(r.avg)}</small>`).join(' + ') : u('wirken', 'cast')}</span></div>`;
-        }).join('') : '';
-        const parts = base.filter(r => r.parts.length || r.dice.length).map(r => calcParts(r, W.abil()[abil - 1])).join(' · ');
-        body = `<div class="sheet"><p class="meta">${spellMeta(def).join(' · ')}</p>${rows ? `<div class="grades">${rows}</div>` : ''}
-          ${parts ? `<p class="hint">${u('Zusammengesetzt', 'Made up of')} (${lv}): ${parts}${ctx.life && def.level && (def.duration || {}).durationType !== 'Instantaneous' && base.some(r => r.heal && r.dice.length) ? '. ' + u(`Jünger des Lebens: +${2 + def.level} (2 + Grad) nur bei der Heilung in dem Zug, in dem du den Zauber wirkst.`, `Disciple of Life: +${2 + def.level} (2 + level) only for healing on the turn you cast the spell.`) : ''}${ctx.life && def.level && (def.duration || {}).durationType === 'Instantaneous' && base.some(r => r.heal && r.dice.length) ? '. ' + u('Jünger des Lebens gilt für jede geheilte Kreatur, aber nur in dem Zug, in dem du den Zauber wirkst.', 'Disciple of Life applies to each creature healed, but only on the turn you cast the spell.') : ''}</p>` : ''}
-          ${def.description ? `<div class="rt">${richText(def.description)}</div>` : ''}</div>`;
-      }
-      let freeH = '';
-      if (free) {
-        const f = W.freeSpells(d).find(x => x.id === 'f' + (def.id || def.name));
-        if (f) {
-          const left = f.max - freeUsed(f, st);
-          freeH = `<span class="free">${u('frei', 'free')} ${Array.from({ length: f.max }, (_, i) => `<button class="pip respip${i < left ? ' on' : ''}" data-fsp="${esc(f.id)}" data-rd="${i < left ? 1 : -1}" aria-label="${i < left ? u('verbrauchen', 'spend') : u('zurück', 'regain')}"><i></i></button>`).join('')}</span>`;
-        }
-      }
-      h += `<div class="card spell clspell"><button class="cardhead" data-sp="${esc(id)}" aria-expanded="${open}"><b>${esc(tr(def.name))}</b>
-        <span>${[lv, hit].concat(flags).filter(Boolean).join(' · ')}</span>${val ? `<span class="clval">${val}${def.level && base.length && !free ? ` <small>(${u('mit ' + def.level + '. Grad', 'at level ' + def.level)})</small>` : ''}</span>` : ''}</button>${freeH}${body}</div>`;
-    }
+    h += spellSection(d, st, { abil: 5, life: C.life, potent: C.potent });
     h += `<p class="hint">${u('Zauber antippen: Werte je Grad, Wirken verbraucht einen Zauberplatz. K = Konzentration, R = Ritual.', 'Tap a spell: values per level; casting spends a spell slot. C = Concentration, R = Ritual.')}</p>
       <div class="row small restrow"><button data-u="sync">${u('Von D&amp;D Beyond laden', 'Reload from D&amp;D Beyond')}</button></div>`;
+    return h;
+  }
+  // ---------- Paladin-Menü: Handauflegen, Göttlicher Schlag, Göttliche Macht, Auren, Zauber ----------
+  function palRender(d, st) {
+    const P = W.paladin(d);
+    const cls = (d.classes || []).map(c => tr(c.definition.name) + ' ' + c.level + (c.subclassDefinition ? ' · ' + tr(c.subclassDefinition.name) : '')).join(' / ');
+    const raging = P.barb && st.rage && st.rage.on;
+    let h = `<div class="head"><div><b>${esc(d.name)}</b><small>${esc(cls)}</small></div><div class="dcbox"><small>${u('Zauber-SG', 'Spell DC')}</small><b>${P.dc}</b><small>${u('Angriff', 'Attack')} ${W.sign(P.atk)}</small></div></div>${restHtml()}${settingsHtml()}
+      ${WILD.msg && WILD.msg.cls === 'warn' ? `<p class="warn">${WILD.msg.text}</p>` : ''}`;
+    if (raging) h += `<p class="warn">🔥 ${u('Im Kampfrausch kannst du keine Zauber wirken, also auch keinen Göttlichen Schlag. Handauflegen geht.', 'While raging you can’t cast spells, so no Divine Smite either. Lay on Hands still works.')}</p>`;
+    if (st.conc) h += concBox(st, W.druid(d)) + (st.concCheck ? '' : `<div class="row small concdmg"><input id="ccdmg" type="number" inputmode="numeric" min="0" placeholder="${u('Schaden', 'Damage')}" aria-label="${u('Erlittener Schaden', 'Damage taken')}"><button data-conchk>${u('Schaden genommen', 'Took damage')}</button></div>`);
+
+    // Handauflegen
+    if (P.loh) {
+      const used = resUsed(P.loh, st), left = P.loh.max - used;
+      h += `<h3>🤲 ${u('Handauflegen', 'Lay on Hands')} <small>${u('Bonusaktion · lange Rast', 'Bonus Action · Long Rest')}</small></h3>
+        <div class="loh"><div class="lohpool"><b>${left}</b><small>/ ${P.loh.max} ${u('TP im Vorrat', 'HP in pool')}</small></div>
+        <div class="lohctl"><input id="lohn" type="number" inputmode="numeric" min="1" max="${left}" value="${Math.min(left, WILD.lohN || 5) || ''}" aria-label="${u('Trefferpunkte', 'Hit points')}">
+          <button data-loh="heal" ${left ? '' : 'disabled'}>${u('Heilen', 'Heal')}</button></div>
+        <div class="row small lohq">${[1, 5, 10].filter(n => n <= P.loh.max).map(n => `<button data-lohq="${n}">${n}</button>`).join('')}<button data-lohq="${left}">${u('Alles', 'All')}</button>
+          <button data-loh="poison" ${left >= 5 ? '' : 'disabled'}>☠ ${u('Vergiftung heilen (5)', 'Cure poison (5)')}</button></div></div>`;
+    }
+
+    // Göttlicher Schlag
+    if (P.smiteDef) {
+      const max = W.slotsMax(d);
+      const freeUsed = !!st.freeSmite;
+      const sid = 's' + (P.smiteDef.id || P.smiteDef.name);
+      h += `<h3>⚡ ${u('Göttlicher Schlag', 'Divine Smite')} <small>${u('Bonusaktion direkt nach einem Treffer', 'Bonus Action right after a hit')}</small></h3>`;
+      if (!P.smitePrepared) h += `<p class="muted">${u('Göttlicher Schlag ist nicht vorbereitet.', 'Divine Smite is not prepared.')}</p>`;
+      h += '<div class="grades smite">' + max.map((n, i) => {
+        const L = i + 1, left = n - Math.min(n, slotUsed(d, st, L));
+        const dice = 1 + L; // 2W8 auf Grad 1, +1W8 je Grad
+        return `<div class="grade"><button data-cast="${L}" data-spid="${esc(sid)}" ${left && !raging ? '' : 'disabled'}>${u(L + '. Grad', 'Level ' + L)} <small>(${left})</small></button>
+          <span><b>${W.dice(dice + 'd8')}</b> ${u('gleißend', 'radiant')} <small>Ø ${Math.floor(dice * 4.5)} · ${u('gegen Unhold/Untote', 'vs Fiend/Undead')} ${W.dice((dice + 1) + 'd8')}</small></span></div>`;
+      }).join('') + '</div>';
+      if (P.freeSmite) h += `<div class="row small"><button class="cduse" data-freesmite ${freeUsed || raging ? 'disabled' : ''}>${freeUsed ? u('Freier Schlag verbraucht', 'Free smite used') : u('Ohne Zauberplatz (1× pro langer Rast): ', 'Without a slot (1× per Long Rest): ') + W.dice('2d8')}</button></div>`;
+      h += `<p class="hint">${u('Kritischer Treffer: die Würfel des Schlags verdoppeln. Der Zauberplatz wird beim Antippen verbraucht.', 'Critical hit: double the smite dice. Tapping spends the spell slot.')}</p>`;
+    }
+    if (P.radiant) h += `<p class="note">✨ ${u('Gleißende Schläge: jeder Treffer mit einer Nahkampfwaffe oder einem waffenlosen Schlag macht', 'Radiant Strikes: every hit with a melee weapon or an Unarmed Strike deals')} <b>+${W.dice('1d8')}</b> ${u('gleißenden Schaden.', 'radiant damage.')}</p>`;
+
+    // Göttliche Macht
+    if (P.cd) {
+      const used = resUsed(P.cd, st), left = P.cd.max - used;
+      h += `<h3>✨ ${u('Göttliche Macht', 'Channel Divinity')} <small>${left} / ${P.cd.max} · ${u('kurze Rast: +1, lange Rast: alle', 'Short Rest: +1, Long Rest: all')}</small></h3>
+        <div class="respips cdpips">${Array.from({ length: P.cd.max }, (_, i) => `<button class="pip respip${i < left ? ' on' : ''}" data-res="${P.cd.id}" data-rd="${i < left ? 1 : -1}" aria-label="${i < left ? u('verbrauchen', 'spend') : u('zurück', 'regain')}"><i></i></button>`).join('')}</div>`;
+      const fx = [];
+      for (const o of P.opts) {
+        const k = o.toLowerCase();
+        if (k === 'divine sense') fx.push([u('Göttliches Gespür', 'Divine Sense'), '', u(`Bonusaktion: 10 Minuten lang spürst du Himmlische, Unholde und Untote in ${ft(60)}.`, `Bonus Action: for 10 minutes you sense Celestials, Fiends and Undead within ${ft(60)}.`), o]);
+        else if (k === 'sacred weapon') fx.push([u('Heilige Waffe', 'Sacred Weapon'), `<b>+${Math.max(1, P.cha)}</b> ${u('auf Angriffe', 'to attacks')}`, u('10 Minuten: Charismamodifikator auf Angriffswürfe mit der Waffe, sie leuchtet; Schaden wahlweise gleißend.', '10 minutes: Charisma modifier to attack rolls with the weapon, which sheds light; damage can be radiant.'), o]);
+        else if (k === 'vow of enmity') fx.push([u('Feindschaftsschwur', 'Vow of Enmity'), u('Vorteil', 'Advantage'), u(`1 Minute Vorteil auf Angriffswürfe gegen eine Kreatur in ${ft(30)}.`, `1 minute of Advantage on attack rolls against one creature within ${ft(30)}.`), o]);
+        else if (k === 'abjure foes') fx.push([u('Feinde bannen', 'Abjure Foes'), `<b>${u('WEI', 'WIS')}-${u('RW', 'save')} ${u('SG', 'DC')} ${P.dc}</b>`, u(`Bis zu ${Math.max(1, P.cha)} Kreaturen in ${ft(60)}: bei Misserfolg 1 Minute verängstigt.`, `Up to ${Math.max(1, P.cha)} creatures within ${ft(60)}: Frightened for 1 minute on a failed save.`), o]);
+        else fx.push([tr(o), '', u('Beschreibung auf dem Bogen.', 'See the sheet for details.'), o]);
+      }
+      h += '<div class="cdlist">' + fx.map(([n, val, txt, key]) => `<div class="card cdfx"><div class="cdhead"><b>${esc(n)}</b>${val ? `<span>${val}</span>` : ''}</div><p>${txt}</p>
+        <button class="cduse" data-cdo="${esc(key)}" data-cdk="pal" ${left ? '' : 'disabled'} aria-label="${esc(n)}: ${u('einsetzen, 1 Anwendung', 'use, 1 use')}">${u('Einsetzen', 'Use')}</button></div>`).join('') + '</div>';
+    }
+
+    // Auren
+    if (P.aura) h += `<h3>🛡 ${u('Auren', 'Auras')}</h3><p class="note">${u('Aura des Schutzes', 'Aura of Protection')} (${ft(P.aura.radius)}): ${u('du und Verbündete', 'you and allies')} <b>+${P.aura.bonus}</b> ${u('auf Rettungswürfe', 'to saving throws')}.${P.courage ? ' ' + u('Aura des Mutes: immun gegen Verängstigt.', 'Aura of Courage: immune to Frightened.') : ''}</p>`;
+
+    h += spellSection(d, st, { abil: 6 });
+    h += `<div class="row small restrow"><button data-u="sync">${u('Von D&amp;D Beyond laden', 'Reload from D&amp;D Beyond')}</button></div>`;
     return h;
   }
   function wildRender() {
@@ -1849,6 +1959,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     if (WILD.mode === 'atk') { body.innerHTML = atkRender(d, wstate()); return; }
     if (WILD.mode === 'res') { body.innerHTML = resRender(d, wstate()); return; }
     if (WILD.mode === 'cler') { body.innerHTML = clerRender(d, wstate()); return; }
+    if (WILD.mode === 'pal') { body.innerHTML = palRender(d, wstate()); return; }
     const dr = W.druid(d);
     const forms = W.forms(d);
     const st = wstate();
@@ -1955,7 +2066,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       st.fsp = Object.assign({}, st.fsp, { [f.id]: Math.max(0, Math.min(f.max, freeUsed(f, st) + +t.dataset.rd)) }); wsave(st); wildRender(); return;
     }
     if (t.dataset.cdo) {
-      const C = W.cleric(d);
+      const C = t.dataset.cdk === 'pal' ? W.paladin(d) : W.cleric(d);
       if (!C || !C.cd) return;
       const used = resUsed(C.cd, st);
       if (used >= C.cd.max) return;
@@ -1963,6 +2074,24 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       const card = t.closest('.cdfx'), label = card && card.querySelector('b') ? card.querySelector('b').textContent : tr(t.dataset.cdo);
       toast({ cls: 'ok', text: esc(label) + ': ' + u('1 Anwendung Göttliche Macht verbraucht', '1 use of Channel Divinity spent') + ' (' + (C.cd.max - used - 1) + '/' + C.cd.max + ').' });
       if (cfg.sync) wildSync({ limited: [{ id: C.cd.id, entityTypeId: C.cd.entityTypeId, used: used + 1, name: C.cd.name, max: C.cd.max }] });
+      return;
+    }
+    if (t.dataset.lohq) { const i = WILD.root.getElementById('lohn'); if (i) { i.value = t.dataset.lohq; WILD.lohN = +t.dataset.lohq; } return; }
+    if (t.dataset.loh) {
+      const P = W.paladin(d);
+      if (!P || !P.loh) return;
+      const used = resUsed(P.loh, st), left = P.loh.max - used;
+      const n = t.dataset.loh === 'poison' ? 5 : Math.max(0, Math.min(left, parseInt((WILD.root.getElementById('lohn') || {}).value, 10) || 0));
+      if (!n || n > left) return;
+      WILD.lohN = t.dataset.loh === 'poison' ? WILD.lohN : n;
+      st.res = Object.assign({}, st.res, { [P.loh.id]: used + n }); wsave(st); wildRender();
+      toast({ cls: 'ok', text: (t.dataset.loh === 'poison' ? u('Vergiftung geheilt (5 Punkte)', 'Poison cured (5 points)') : u(n + ' TP geheilt', n + ' HP healed')) + ' · ' + u('Vorrat ', 'pool ') + (left - n) + '/' + P.loh.max + '.' });
+      if (cfg.sync) wildSync({ limited: [{ id: P.loh.id, entityTypeId: P.loh.entityTypeId, used: used + n, name: P.loh.name, max: P.loh.max }] });
+      return;
+    }
+    if (t.hasAttribute('data-freesmite')) {
+      st.freeSmite = true; wsave(st); wildRender();
+      toast({ cls: 'ok', text: u('Göttlicher Schlag ohne Zauberplatz: 2W8 gleißend. Wieder nach einer langen Rast.', 'Divine Smite without a slot: 2d8 radiant. Again after a Long Rest.') });
       return;
     }
     if (t.hasAttribute('data-conchk')) {
@@ -1975,12 +2104,12 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       const used = st.pactUsed !== undefined ? st.pactUsed : P.used;
       st.pactUsed = Math.max(0, Math.min(P.n, used + +t.dataset.pact)); wsave(st); wildRender(); return;
     }
-    if (t.dataset.rest && (WILD.mode === 'res' || WILD.mode === 'cler')) {
+    if (t.dataset.rest && (WILD.mode === 'res' || WILD.mode === 'cler' || WILD.mode === 'pal')) {
       if (W.pact(d)) st.pactUsed = 0; // Paktmagie: kurze und lange Rast
       const long = t.dataset.rest === 'long';
       // Freie Zauber (Talente usw.): nur im Panel gezählt
       st.fsp = Object.fromEntries(W.freeSpells(d).map(f => [f.id, (long && [1, 2].includes(f.reset)) || (!long && f.reset === 1) ? 0 : freeUsed(f, st)]));
-      if (long) { st.conc = null; st.concCheck = 0; }
+      if (long) { st.conc = null; st.concCheck = 0; st.freeSmite = false; }
       const list = W.resources(d);
       const ch = [];
       for (const r of list) {
@@ -2276,7 +2405,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       #modes button i{font-style:normal;font-size:19px;line-height:1.2}
       #modes button[aria-selected=true]{color:#fff}
       #modes .md-wild[aria-selected=true]{background:#c53131}#modes .md-comp[aria-selected=true]{background:#2e7d5b}#modes .md-rage[aria-selected=true]{background:#d35400}
-      #modes .md-atk[aria-selected=true]{background:#3d5a80}#modes .md-res[aria-selected=true]{background:#2a7f7f}#modes .md-cler[aria-selected=true]{background:#9a7209}
+      #modes .md-atk[aria-selected=true]{background:#3d5a80}#modes .md-res[aria-selected=true]{background:#2a7f7f}#modes .md-cler[aria-selected=true]{background:#9a7209}#modes .md-pal[aria-selected=true]{background:#2f5aa8}
       #panel.resmode{border-color:#2a7f7f}#panel.resmode .bar{background:#2a7f7f}#panel.resmode h3{border-color:#2a7f7f}
       .reslist{display:grid;gap:2px;margin:4px 0 8px}
       .res{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 2px;border-bottom:1px solid var(--line)}
@@ -2462,6 +2591,12 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       .free{display:flex;align-items:center;gap:4px;padding:0 10px 8px;font-size:12px;color:var(--muted)}
       .note{font-size:13px;margin:6px 0}
       .concdmg input{width:90px}
+      .loh{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;align-items:center}
+      .lohpool b{font-size:28px;line-height:1}.lohpool small{display:block;color:var(--muted);font-size:12px}
+      .lohctl{display:flex;gap:6px}.lohctl input{width:70px;min-height:40px;font-size:18px;text-align:center}.lohctl button{flex:1;min-height:40px;border-radius:8px;border:1px solid #2e7d5b;background:#e6f4ec;font-weight:600}
+      .lohq{grid-column:1/-1;flex-wrap:wrap}
+      :host(.dark) .lohctl button{background:#173a2a;color:#d7f5e5}
+      .clspell.unprep{opacity:.6}
       :host(.dark) .guard{background:#3a2f12;color:#ffe3a3}:host(.dark) .guard.lock{background:#3d1714;color:#ffc9c3}
       #gear{font-size:20px}#restbtn{font-size:20px}#restbtn[aria-expanded=true]{background:rgba(255,255,255,.25);border-radius:10px}
       .restpop{display:flex;gap:8px;margin:8px 0}
