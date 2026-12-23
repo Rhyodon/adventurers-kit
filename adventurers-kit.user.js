@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Adventurer's Kit for D&D Beyond
 // @namespace    adventurers-kit
-// @version      2.9.0
+// @version      2.10.0
 // @description  Table helpers for D&D Beyond character sheets (2024 rules): Wild Shape panel with merged stat block, HP and spells, companion menu, and a Rage menu for barbarians.
 // @match        https://www.dndbeyond.com/characters/*
 // @match        https://www.dndbeyond.com/profile/*/characters/*
@@ -29,7 +29,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
 
 (function () {
   'use strict';
-  const GM_VERSION = '2.9.0';
+  const GM_VERSION = '2.10.0';
   if (window.__ddbDeLoaded) return;
   window.__ddbDeLoaded = true;
 
@@ -747,7 +747,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       const atkBonus = (W.modifiers(d) || []).filter(m => m.type === 'bonus' && (m.subType === 'weapon-attacks' || m.subType === (ranged ? 'ranged-weapon-attacks' : 'melee-weapon-attacks'))).reduce((a, m) => a + (m.value || 0), 0);
       const extra = (w.grantedModifiers || []).filter(m => m.type === 'damage' && m.dice && m.dice.diceString)
         .map(m => ({ dice: W.dice(m.dice.diceString), type: tr(m.subType || ''), note: m.restriction || '' }));
-      out.push({ type: W.dmgType(w.damageType), name: w.name, hit: B.pb + B.mods[ab] + magic + atkBonus, dice: W.dice(w.damage.diceString), mod: B.mods[ab] + magic, str: ab === 0, extra,
+      out.push({ finesse, ranged, thrown, dmgKey: String(w.damageType || '').toLowerCase(), type: W.dmgType(w.damageType), name: w.name, hit: B.pb + B.mods[ab] + magic + atkBonus, dice: W.dice(w.damage.diceString || (w.damage.diceCount ? w.damage.diceCount + 'd' + w.damage.diceValue : '')), mod: B.mods[ab] + magic, str: ab === 0, extra,
         reach: ranged ? (w.range + '/' + w.longRange) : null, ab, abMod: B.mods[ab], magic, mastery: W.weaponMastery(w, owned), light: props.includes('Light') });
     }
     out.push({ type: W.dmgType('Bludgeoning'), name: u('Waffenloser Schlag', 'Unarmed Strike'), hit: B.pb + B.mods[0], dice: '', mod: 1 + B.mods[0], str: true, extra: [] });
@@ -1024,6 +1024,33 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       devotion: /devotion/i.test(sub)
     };
   };
+  // ---------- Schurke (Regeln 2024) ----------
+  W.rogue = function (d) {
+    const c = (d.classes || []).find(x => /rogue/i.test(x.definition.name));
+    if (!c) return null;
+    const B = W.basics(d);
+    const lvl = c.level, dex = B.mods[1];
+    const sub = (c.subclassDefinition || {}).name || '';
+    const dc = 8 + dex + B.pb; // Raffinierter Schlag: SG 8 + Geschicklichkeit + Übungsbonus
+    const strikes = [];
+    if (lvl >= 5) strikes.push(
+      ['poison', 1, ['Gift', 'Poison'], ['KON', 'CON'], ['Bei Misserfolg 1 Minute vergiftet (Wiederholung am Ende jedes Zuges). Braucht ein Giftmischerwerkzeug.', 'On a failed save Poisoned for 1 minute (repeats the save at the end of each turn). Needs a Poisoner’s Kit.']],
+      ['trip', 1, ['Umwerfen', 'Trip'], ['GES', 'DEX'], ['Höchstens groß: bei Misserfolg liegt das Ziel am Boden.', 'Large or smaller: Prone on a failed save.']],
+      ['withdraw', 1, ['Rückzug', 'Withdraw'], null, ['Direkt nach dem Angriff bis zur halben Geschwindigkeit bewegen, ohne Gelegenheitsangriffe.', 'Right after the attack move up to half your Speed without provoking Opportunity Attacks.']]);
+    if (lvl >= 9 && /thief/i.test(sub)) strikes.push(['stealth', 1, ['Verstohlener Angriff', 'Stealth Attack'], null, ['Bist du durch Verstecken unsichtbar, beendet dieser Angriff das nicht, wenn du den Zug hinter mindestens Dreiviertel-Deckung beendest.', 'If you are Invisible from Hide, this attack doesn’t end it if you end the turn behind Three-Quarters Cover or better.']]);
+    if (lvl >= 14) strikes.push(
+      ['daze', 2, ['Benommen', 'Daze'], ['KON', 'CON'], ['Bei Misserfolg im nächsten Zug nur Bewegung, Aktion oder Bonusaktion.', 'On a failed save, on its next turn only one of move, action or Bonus Action.']],
+      ['knockout', 6, ['Bewusstlos schlagen', 'Knock Out'], ['KON', 'CON'], ['Bei Misserfolg 1 Minute bewusstlos (endet bei Schaden; Wiederholung am Ende jedes Zuges).', 'On a failed save Unconscious for 1 minute (ends on damage; repeats the save at the end of each turn).']],
+      ['obscure', 3, ['Verhüllen', 'Obscure'], ['GES', 'DEX'], ['Bei Misserfolg bis zum Ende seines nächsten Zuges blind.', 'On a failed save Blinded until the end of its next turn.']]);
+    return {
+      level: lvl, sub, dex, pb: B.pb, dc, dice: Math.ceil(lvl / 2), strikes,
+      aim: lvl >= 3, maxStrikes: lvl >= 11 ? 2 : lvl >= 5 ? 1 : 0,
+      assassin: /assassin/i.test(sub) && lvl >= 3,
+      attacks: W.barbAttacks(d, B).filter(a => a.dice)
+    };
+  };
+  // Hinterhältiger Angriff möglich? Vorteil (auch Ruhiges Zielen) ohne Nachteil, oder Verbündeter am Ziel ohne Nachteil
+  W.sneakOk = s => !s.used && !s.dis && (s.adv || s.aim || s.ally);
   // ---------- Tiergestalt: Panel ----------
   const WILD = { data: null, loaded: 0, host: null, root: null, open: false, timer: 0, view: null, lock: null, check: null };
   const charId = () => (/\/characters\/(\d+)/.exec(location.pathname) || [])[1];
@@ -1420,6 +1447,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     if (W.barb(d)) m.push(['rage', '🔥', u('Rausch', 'Rage')]);
     if (W.cleric(d)) m.push(['cler', '⛪', u('Kleriker', 'Cleric')]);
     if (W.paladin(d)) m.push(['pal', '⚜️', u('Paladin', 'Paladin')]);
+    if (W.rogue(d)) m.push(['rog', '🗡️', u('Schurke', 'Rogue')]);
     if (W.masteries(d).length) m.push(['atk', '⚔️', u('Angriffe', 'Attacks')]);
     if (W.resources(d).length || W.slotsMax(d).length || W.pact(d) || W.freeSpells(d).length) m.push(['res', '🎒', u('Ressourcen', 'Resources')]);
     return m;
@@ -1432,7 +1460,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     const tr2 = u('Kampfrausch', 'Rage');
     const ta = u('Angriffe', 'Attacks');
     const tres = u('Ressourcen', 'Resources');
-    root.getElementById('ttl').textContent = WILD.mode === 'comp' ? tc : WILD.mode === 'rage' ? tr2 : WILD.mode === 'atk' ? ta : WILD.mode === 'res' ? tres : WILD.mode === 'cler' ? u('Kleriker', 'Cleric') : WILD.mode === 'pal' ? u('Paladin', 'Paladin') : t;
+    root.getElementById('ttl').textContent = WILD.mode === 'comp' ? tc : WILD.mode === 'rage' ? tr2 : WILD.mode === 'atk' ? ta : WILD.mode === 'res' ? tres : WILD.mode === 'cler' ? u('Kleriker', 'Cleric') : WILD.mode === 'pal' ? u('Paladin', 'Paladin') : WILD.mode === 'rog' ? u('Schurke', 'Rogue') : t;
     const at = root.getElementById('atab');
     at.setAttribute('aria-label', ta + ' / ' + u('Waffenmeisterung', 'Weapon Mastery')); at.title = at.getAttribute('aria-label');
     const rt = root.getElementById('rtab');
@@ -1944,6 +1972,47 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     h += `<div class="row small restrow"><button data-u="sync">${u('Von D&amp;D Beyond laden', 'Reload from D&amp;D Beyond')}</button></div>`;
     return h;
   }
+  // ---------- Schurken-Menü: Hinterhältiger Angriff mit Prüfliste, Ruhiges Zielen, Raffinierter Schlag ----------
+  function rogState(st) { return Object.assign({ turn: 1, used: false, adv: false, ally: false, dis: false, aim: false, cs: [] }, st.rog); }
+  function rogRender(d, st) {
+    const S = W.rogue(d), s = rogState(st);
+    const cls = (d.classes || []).map(c => tr(c.definition.name) + ' ' + c.level + (c.subclassDefinition ? ' · ' + tr(c.subclassDefinition.name) : '')).join(' / ');
+    const ok = W.sneakOk(s);
+    const cost = S.strikes.filter(x => s.cs.includes(x[0])).reduce((a, x) => a + x[1], 0);
+    const left = Math.max(0, S.dice - cost);
+    let h = `<div class="head"><div><b>${esc(d.name)}</b><small>${esc(cls)}</small></div><div class="dcbox"><small>${u('Hinterhältig', 'Sneak Attack')}</small><b>${W.dice(S.dice + 'd6')}</b>${S.maxStrikes ? `<small>${u('SG', 'DC')} ${S.dc}</small>` : ''}</div></div>${restHtml()}${settingsHtml()}
+      ${WILD.msg && WILD.msg.cls === 'warn' ? `<p class="warn">${WILD.msg.text}</p>` : ''}`;
+    h += `<div class="turnbar"><span>${u('Zug', 'Turn')} <b>${s.turn}</b></span><button data-rg="next">${u('Nächster Zug', 'Next turn')} ▶</button></div>`;
+    h += `<div class="sneak ${s.used ? 'done' : ok ? 'ok' : 'no'}">${s.used ? u('✓ Hinterhältiger Angriff in diesem Zug genutzt', '✓ Sneak Attack used this turn') : ok ? u('Hinterhältiger Angriff möglich', 'Sneak Attack possible') : u('Hinterhältiger Angriff noch nicht möglich', 'Sneak Attack not possible yet')}</div>`;
+    const tog = (k, label, sub) => `<button class="chk${s[k] ? ' on' : ''}" data-rg="${k}" aria-pressed="${!!s[k]}"><i>${s[k] ? '✓' : ''}</i><span>${label}${sub ? `<small>${sub}</small>` : ''}</span></button>`;
+    h += '<div class="chks">' + tog('adv', u('Vorteil auf den Angriff', 'Advantage on the attack')) +
+      tog('ally', u('Verbündeter neben dem Ziel', 'Ally next to the target'), u(`höchstens ${ft(5)} entfernt, nicht kampfunfähig`, `within ${ft(5)}, not Incapacitated`)) +
+      tog('dis', u('Nachteil auf den Angriff', 'Disadvantage on the attack'), u('hebt Vorteil auf und sperrt den Verbündeten-Weg', 'cancels Advantage and blocks the ally route')) +
+      (S.aim ? tog('aim', u('Ruhiges Zielen', 'Steady Aim'), u('Bonusaktion, nur ohne Bewegung in diesem Zug; Geschwindigkeit danach 0', 'Bonus Action, only if you haven’t moved this turn; Speed 0 afterwards')) : '') + '</div>';
+    if (S.assassin) h += `<p class="note">🗡 ${u('Meucheln: in der ersten Runde Vorteil gegen Kreaturen, die noch nicht am Zug waren; trifft dein Hinterhältiger Angriff, +' + S.level + ' Schaden.', 'Assassinate: in the first round Advantage against creatures that haven’t taken a turn; if your Sneak Attack hits, +' + S.level + ' damage.')}</p>`;
+
+    // Raffinierter Schlag
+    if (S.maxStrikes) {
+      h += `<h3>🎯 ${u('Raffinierter Schlag', 'Cunning Strike')} <small>${u('bis zu', 'up to')} ${S.maxStrikes} · ${u('SG', 'DC')} ${S.dc}</small></h3><div class="cslist">` + S.strikes.map(([k, c, n, sv, txt]) => {
+        const on = s.cs.includes(k), can = on || (s.cs.length < S.maxStrikes && c <= left);
+        return `<button class="cs${on ? ' on' : ''}" data-cs="${k}" ${can ? '' : 'disabled'} aria-pressed="${on}"><b>${u(n[0], n[1])}</b> <small>−${W.dice(c + 'd6')}${sv ? ' · ' + u(sv[0], sv[1]) + '-' + u('RW', 'save') + ' ' + u('SG', 'DC') + ' ' + S.dc : ''}</small><span>${u(txt[0], txt[1])}</span></button>`;
+      }).join('') + '</div>';
+    }
+
+    // Waffen
+    h += `<h3>⚔️ ${u('Angriffe', 'Attacks')}</h3><div class="rgatk">`;
+    for (const a of S.attacks) {
+      const can = a.finesse || a.ranged;
+      const sn = left ? W.dice(left + 'd6') : '';
+      const [wc, wv] = String(a.dice).split(/[Wd]/).map(Number);
+      const avg = (wc || 0) * ((wv || 0) + 1) / 2 + a.mod + (can ? left * 3.5 : 0);
+      h += `<div class="card rga${can ? '' : ' bad'}"><div class="cdhead"><b>${esc(tr(a.name))}</b><span>${u('Angriff', 'Attack')} ${W.sign(a.hit)}</span></div>
+        <p><b>${a.dice} ${a.mod ? (a.mod > 0 ? '+ ' : '− ') + Math.abs(a.mod) : ''}${can && sn ? ' + ' + sn : ''}</b> ${a.type} <small>Ø ${Math.floor(avg)}</small>${a.extra.map(x => ` <small>+ ${x.dice} ${x.type}</small>`).join('')}</p>
+        ${can ? `<button class="cduse" data-rg="hit" ${ok ? '' : 'disabled'}>${u('Treffer mit Hinterhältigem Angriff', 'Hit with Sneak Attack')}</button>` : `<p class="muted">${u('Keine Finesse- oder Fernkampfwaffe: kein Hinterhältiger Angriff.', 'Not a Finesse or Ranged weapon: no Sneak Attack.')}</p>`}</div>`;
+    }
+    h += `</div><p class="hint">${u('Einmal pro Zug. Kritischer Treffer: auch die Würfel des Hinterhältigen Angriffs verdoppeln. „Nächster Zug“ setzt alles zurück.', 'Once per turn. Critical hit: double the Sneak Attack dice too. “Next turn” resets everything.')}</p>`;
+    return h;
+  }
   function wildRender() {
     const d = WILD.data;
     const root = WILD.root;
@@ -1960,6 +2029,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
     if (WILD.mode === 'res') { body.innerHTML = resRender(d, wstate()); return; }
     if (WILD.mode === 'cler') { body.innerHTML = clerRender(d, wstate()); return; }
     if (WILD.mode === 'pal') { body.innerHTML = palRender(d, wstate()); return; }
+    if (WILD.mode === 'rog') { body.innerHTML = rogRender(d, wstate()); return; }
     const dr = W.druid(d);
     const forms = W.forms(d);
     const st = wstate();
@@ -2076,6 +2146,22 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       if (cfg.sync) wildSync({ limited: [{ id: C.cd.id, entityTypeId: C.cd.entityTypeId, used: used + 1, name: C.cd.name, max: C.cd.max }] });
       return;
     }
+    if (t.dataset.rg || t.dataset.cs) {
+      const S = W.rogue(d); if (!S) return;
+      const s = rogState(st);
+      if (t.dataset.cs) {
+        const k = t.dataset.cs;
+        s.cs = s.cs.includes(k) ? s.cs.filter(x => x !== k) : s.cs.concat(k).slice(-S.maxStrikes);
+      } else if (t.dataset.rg === 'next') { s.turn += 1; s.used = false; s.adv = false; s.ally = false; s.dis = false; s.aim = false; s.cs = []; }
+      else if (t.dataset.rg === 'hit') {
+        if (!W.sneakOk(s)) return;
+        const names = S.strikes.filter(x => s.cs.includes(x[0])).map(x => u(x[2][0], x[2][1]));
+        const cost = S.strikes.filter(x => s.cs.includes(x[0])).reduce((a, x) => a + x[1], 0);
+        s.used = true;
+        toast({ cls: 'ok', text: u('Hinterhältiger Angriff: ', 'Sneak Attack: ') + W.dice(Math.max(0, S.dice - cost) + 'd6') + (names.length ? ' · ' + names.join(', ') + ' (' + u('SG ', 'DC ') + S.dc + ')' : '') + '.' });
+      } else s[t.dataset.rg] = !s[t.dataset.rg];
+      st.rog = s; wsave(st); wildRender(); return;
+    }
     if (t.dataset.lohq) { const i = WILD.root.getElementById('lohn'); if (i) { i.value = t.dataset.lohq; WILD.lohN = +t.dataset.lohq; } return; }
     if (t.dataset.loh) {
       const P = W.paladin(d);
@@ -2104,7 +2190,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       const used = st.pactUsed !== undefined ? st.pactUsed : P.used;
       st.pactUsed = Math.max(0, Math.min(P.n, used + +t.dataset.pact)); wsave(st); wildRender(); return;
     }
-    if (t.dataset.rest && (WILD.mode === 'res' || WILD.mode === 'cler' || WILD.mode === 'pal')) {
+    if (t.dataset.rest && (WILD.mode === 'res' || WILD.mode === 'cler' || WILD.mode === 'pal' || WILD.mode === 'rog')) {
       if (W.pact(d)) st.pactUsed = 0; // Paktmagie: kurze und lange Rast
       const long = t.dataset.rest === 'long';
       // Freie Zauber (Talente usw.): nur im Panel gezählt
@@ -2405,7 +2491,7 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       #modes button i{font-style:normal;font-size:19px;line-height:1.2}
       #modes button[aria-selected=true]{color:#fff}
       #modes .md-wild[aria-selected=true]{background:#c53131}#modes .md-comp[aria-selected=true]{background:#2e7d5b}#modes .md-rage[aria-selected=true]{background:#d35400}
-      #modes .md-atk[aria-selected=true]{background:#3d5a80}#modes .md-res[aria-selected=true]{background:#2a7f7f}#modes .md-cler[aria-selected=true]{background:#9a7209}#modes .md-pal[aria-selected=true]{background:#2f5aa8}
+      #modes .md-atk[aria-selected=true]{background:#3d5a80}#modes .md-res[aria-selected=true]{background:#2a7f7f}#modes .md-cler[aria-selected=true]{background:#9a7209}#modes .md-pal[aria-selected=true]{background:#2f5aa8}#modes .md-rog[aria-selected=true]{background:#4a4a4a}
       #panel.resmode{border-color:#2a7f7f}#panel.resmode .bar{background:#2a7f7f}#panel.resmode h3{border-color:#2a7f7f}
       .reslist{display:grid;gap:2px;margin:4px 0 8px}
       .res{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 2px;border-bottom:1px solid var(--line)}
@@ -2597,6 +2683,16 @@ Rules: Wild Shape and Circle of the Moon as in the 2024 Player's Handbook. Optio
       .lohq{grid-column:1/-1;flex-wrap:wrap}
       :host(.dark) .lohctl button{background:#173a2a;color:#d7f5e5}
       .clspell.unprep{opacity:.6}
+      .turnbar{display:flex;justify-content:space-between;align-items:center;margin:8px 0}.turnbar button{min-height:40px;padding:4px 14px;border-radius:8px;border:1px solid var(--line);background:var(--chip);font-weight:600}
+      .sneak{border-radius:10px;padding:10px;font-weight:700;text-align:center;margin:4px 0 8px}
+      .sneak.ok{background:#e3f4e8;color:#1d5e33;border:1px solid #2e7d5b}.sneak.no{background:var(--chip);color:var(--muted);border:1px dashed var(--line)}.sneak.done{background:#eef0f3;color:#3d4a5c;border:1px solid #9aa6b5}
+      :host(.dark) .sneak.ok{background:#16382a;color:#c9f2da}:host(.dark) .sneak.done{background:#262c35;color:#c4ccd8}
+      .chks{display:grid;gap:6px}.chk{display:flex;gap:10px;align-items:center;text-align:left;min-height:44px;padding:6px 10px;border-radius:10px;border:1px solid var(--line);background:var(--card)}
+      .chk i{width:24px;height:24px;border-radius:6px;border:2px solid var(--muted);display:flex;align-items:center;justify-content:center;font-style:normal;font-weight:700;flex:none}
+      .chk.on i{background:#2e7d5b;border-color:#2e7d5b;color:#fff}.chk small{display:block;color:var(--muted);font-size:12px}
+      .cslist{display:grid;gap:6px}.cs{text-align:left;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--card)}.cs span{display:block;font-size:12px;color:var(--muted);margin-top:2px}
+      .cs.on{border-color:#4a4a4a;box-shadow:inset 0 0 0 2px #4a4a4a}.cs[disabled]{opacity:.45}
+      .rga{padding:8px 10px}.rga p{margin:4px 0}
       :host(.dark) .guard{background:#3a2f12;color:#ffe3a3}:host(.dark) .guard.lock{background:#3d1714;color:#ffc9c3}
       #gear{font-size:20px}#restbtn{font-size:20px}#restbtn[aria-expanded=true]{background:rgba(255,255,255,.25);border-radius:10px}
       .restpop{display:flex;gap:8px;margin:8px 0}

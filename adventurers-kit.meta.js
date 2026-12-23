@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Adventurer's Kit for D&D Beyond
 // @namespace    adventurers-kit
-// @version      2.9.0
+// @version      2.10.0
 // @description  Table helpers for D&D Beyond character sheets (2024 rules): Wild Shape panel with merged stat block, HP and spells, companion menu, and a Rage menu for barbarians.
 // @match        https://www.dndbeyond.com/characters/*
 // @match        https://www.dndbeyond.com/profile/*/characters/*
