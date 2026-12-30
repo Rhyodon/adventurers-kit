@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Adventurer's Kit for D&D Beyond + German translation
 // @namespace    adventurers-kit-de
-// @version      2.10.0
+// @version      2.11.0
 // @description  Spieltisch-Helfer für D&D-Beyond-Charakterbögen (Tiergestalt, Begleiter, Kampfrausch) und deutsche Übersetzung des Bogens mit Meter und Kilogramm.
 // @description:en  Table helpers for D&D Beyond character sheets (Wild Shape, companions, Rage) plus a German translation of the sheet with metric units.
 // @match        https://www.dndbeyond.com/characters/*
@@ -49,7 +49,7 @@ THE SOFTWARE.
 
 (function () {
   'use strict';
-  const GM_VERSION = '2.10.0';
+  const GM_VERSION = '2.11.0';
   if (window.__ddbDeLoaded) return;
   window.__ddbDeLoaded = true;
 
@@ -1089,6 +1089,75 @@ THE SOFTWARE.
   };
   // Hinterhältiger Angriff möglich? Vorteil (auch Ruhiges Zielen) ohne Nachteil, oder Verbündeter am Ziel ohne Nachteil
   W.sneakOk = s => !s.used && !s.dis && (s.adv || s.aim || s.ally);
+  // ---------- Merkmale aus Volk und Talenten (Regeln 2024) ----------
+  // Platzhalter in den Kurztexten von D&D Beyond ausfüllen: {{proficiency}}, {{modifier:str#signed}}, {{2*characterlevel}} …
+  W.tpl = function (text, c) {
+    return String(text || '').replace(/\{\{\s*([^}#]+?)\s*(?:#(signed|unsigned))?\s*\}\}/g, (all, expr, fmt) => {
+      let v = null;
+      const e = expr.trim().toLowerCase();
+      let m;
+      if (e === 'proficiency') v = c.pb;
+      else if ((m = /^modifier:(str|dex|con|int|wis|cha)$/.exec(e))) v = c.mods[['str', 'dex', 'con', 'int', 'wis', 'cha'].indexOf(m[1])];
+      else if ((m = /^(?:(\d+)\*)?characterlevel$/.exec(e))) v = (+m[1] || 1) * c.level;
+      if (v === null) return expr;
+      return fmt === 'signed' ? W.sign(v) : String(v);
+    });
+  };
+  // Nur Daten, keine Regeln: Talente ohne Spielwert am Tisch
+  W.TRAIT_SKIP = /ability score improvement|^\d*:?\s*weapon mastery$|^fighting style$|^creature type$|^size$|^speed$|^languages$/i;
+  // Bekannte Merkmale: fertige Werte; kurze eigene Beschreibung (DE/EN); Knöpfe
+  W.TRAIT = {
+    'adrenaline rush': c => ({ val: [`+${c.pb} temp. TP`, `+${c.pb} temp HP`], txt: [`Bonusaktion: Spurt, dazu ${c.pb} temporäre TP (temporäre TP addieren sich nicht, der höhere Wert zählt). ${c.pb}-mal, kurze oder lange Rast.`, `Bonus Action: Dash and gain ${c.pb} Temporary HP (Temporary HP don’t stack, the higher value counts). ${c.pb} times, Short or Long Rest.`], act: [['adrenaline', ['Spurt + temp. TP', 'Dash + temp HP']]] }),
+    'relentless endurance': () => ({ val: ['1 TP', '1 HP'], txt: ['Einmal pro langer Rast: Fällst du auf 0 TP, ohne sofort zu sterben, fällst du stattdessen auf 1 TP.', 'Once per Long Rest: when reduced to 0 HP but not killed outright, drop to 1 HP instead.'], act: [['relentless', ['Auf 1 TP setzen', 'Set to 1 HP']]] }),
+    'lucky': c => ({ res: 'luck points', val: [`${c.pb} Glückspunkte`, `${c.pb} Luck Points`], txt: ['Je 1 Punkt: Vorteil auf einen eigenen W20-Test, oder Nachteil auf einen Angriffswurf gegen dich. Nach einer langen Rast alle zurück.', '1 point each: Advantage on your own D20 Test, or Disadvantage on an attack roll against you. All back after a Long Rest.'],
+      act: [['luck-adv', ['Vorteil für mich', 'Advantage for me']], ['luck-dis', ['Nachteil für Angreifer', 'Disadvantage for attacker']]] }),
+    'healing hands': c => ({ val: [`${c.pb}W4 TP`, `${c.pb}d4 HP`], txt: [`Einmal pro langer Rast als Magieaktion: eine berührte Kreatur heilt ${c.pb}W4 TP.`, `Once per Long Rest as a Magic action: a creature you touch regains ${c.pb}d4 HP.`], act: [['use', ['Heilen', 'Heal']]] }),
+    'celestial revelation': c => ({ val: [`+${c.pb} Schaden`, `+${c.pb} damage`], txt: [`Einmal pro langer Rast, 1 Minute: einmal pro Zug +${c.pb} Schaden (Himmlische Schwingen und Inneres Strahlen gleißend, Nekrotisches Leichentuch nekrotisch). Schwingen: Fliegen mit deiner Geschwindigkeit. Strahlen: helles Licht ${ft(10)}, am Zugende ${c.pb} gleißender Schaden an Kreaturen in ${ft(10)}. Leichentuch: Kreaturen in ${ft(10)} CHA-Rettungswurf SG ${8 + c.mods[5] + c.pb} oder verängstigt.`,
+      `Once per Long Rest, 1 minute: once per turn +${c.pb} damage (Heavenly Wings and Inner Radiance radiant, Necrotic Shroud necrotic). Wings: fly at your Speed. Radiance: bright light ${ft(10)}, ${c.pb} radiant damage to creatures within ${ft(10)} at the end of your turn. Shroud: creatures within ${ft(10)} CHA save DC ${8 + c.mods[5] + c.pb} or Frightened.`], act: [['use', ['Verwandeln', 'Transform']]] }),
+    'stonecunning': c => ({ val: [`${ft(60)} Erschütterungssinn`, `${ft(60)} Tremorsense`], txt: [`Bonusaktion: 10 Minuten Erschütterungssinn ${ft(60)}, solange du Stein berührst. ${c.pb}-mal pro langer Rast.`, `Bonus Action: Tremorsense ${ft(60)} for 10 minutes while touching stone. ${c.pb} times per Long Rest.`], act: [['use', ['Einsetzen', 'Use']]] }),
+    'breath weapon': c => { const n = c.level >= 17 ? 4 : c.level >= 11 ? 3 : c.level >= 5 ? 2 : 1; return { val: [`${n}W10`, `${n}d10`], txt: [`Ersetzt einen Angriff: Kegel ${ft(15)} oder Linie ${ft(30)}, GES-Rettungswurf SG ${8 + c.mods[2] + c.pb}, halb bei Erfolg. ${c.pb}-mal pro langer Rast.`, `Replaces an attack: ${ft(15)} cone or ${ft(30)} line, DEX save DC ${8 + c.mods[2] + c.pb}, half on success. ${c.pb} times per Long Rest.`], act: [['use', ['Einsetzen', 'Use']]] }; },
+    "stone's endurance": c => ({ val: [`−1W12${W.sign(c.mods[2])}`, `−1d12${W.sign(c.mods[2])}`], txt: [`Reaktion, wenn du Schaden nimmst: um 1W12 + Konstitution verringern. ${c.pb}-mal pro langer Rast.`, `Reaction when you take damage: reduce it by 1d12 + Constitution. ${c.pb} times per Long Rest.`], act: [['use', ['Einsetzen', 'Use']]] }),
+    'alert': c => ({ val: [`+${c.pb} Initiative`, `+${c.pb} Initiative`], txt: ['Übungsbonus auf Initiative; nach dem Würfeln darfst du die Initiative mit einem willigen Verbündeten tauschen.', 'Proficiency Bonus to Initiative; after rolling you can swap Initiative with a willing ally.'] }),
+    'great weapon master': c => ({ val: [`+${c.pb} Schaden`, `+${c.pb} damage`], txt: ['Treffer mit einer schweren Waffe im Rahmen der Angriffsaktion: zusätzlicher Schaden in Höhe des Übungsbonus. Nach einem kritischen Treffer oder wenn du eine Kreatur auf 0 TP bringst: ein Angriff als Bonusaktion.', 'Hit with a Heavy weapon as part of the Attack action: extra damage equal to your Proficiency Bonus. After a Critical Hit or reducing a creature to 0 HP: one attack as a Bonus Action.'] }),
+    'tough': c => ({ val: [`+${2 * c.level} TP max.`, `+${2 * c.level} max HP`], txt: ['Ist im Maximum von D&D Beyond schon eingerechnet.', 'Already included in the D&D Beyond maximum.'] }),
+    'dwarven toughness': c => ({ val: [`+${c.level} TP max.`, `+${c.level} max HP`], txt: ['Ist im Maximum von D&D Beyond schon eingerechnet.', 'Already included in the D&D Beyond maximum.'] }),
+    'sharpshooter': () => ({ txt: ['Fernkampf mit Waffen: ignoriert halbe und Dreiviertel-Deckung, kein Nachteil auf große Entfernung oder mit Gegnern in Reichweite.', 'Ranged weapon attacks: ignore Half and Three-Quarters Cover, no Disadvantage at long range or with enemies nearby.'] }),
+    'archery': () => ({ val: ['+2 Fernkampf', '+2 ranged'], txt: ['Ist im Angriffsbonus schon eingerechnet.', 'Already included in the attack bonus.'] }),
+    'tavern brawler': c => ({ val: [`1W4${W.sign(c.mods[0])}`, `1d4${W.sign(c.mods[0])}`], txt: [`Waffenloser Schlag: 1W4${W.sign(c.mods[0])} Schaden, Einsen beim Schaden neu würfeln; einmal pro Zug ${ft(5)} wegstoßen.`, `Unarmed Strike: 1d4${W.sign(c.mods[0])} damage, reroll 1s on damage; once per turn push ${ft(5)}.`] }),
+    'grappler': () => ({ txt: ['Treffer mit waffenlosem Schlag: zusätzlich packen oder stoßen; Vorteil auf Angriffe gegen Kreaturen, die du gepackt hast.', 'Unarmed Strike hit: also Grapple or Shove; Advantage on attacks against creatures you have Grappled.'] }),
+    'savage attacker': () => ({ txt: ['Einmal pro Zug: Schadenswürfel einer Waffe zweimal würfeln und den besseren Wurf nehmen.', 'Once per turn: roll a weapon’s damage dice twice and use either roll.'] }),
+    'healer': c => ({ val: [`TW + ${c.pb}`, `HD + ${c.pb}`], txt: [`Nutzaktion mit Heilerset: Die Kreatur gibt einen Trefferwürfel aus und heilt ihn + ${c.pb}. Bei Heilwürfen Einsen neu würfeln.`, `Utilize action with a Healer’s Kit: the creature spends a Hit Point Die and regains it + ${c.pb}. Reroll 1s on healing dice.`] }),
+    'musician': c => ({ val: [`${c.pb} ${u('Verbündete', 'allies')}`, `${c.pb} allies`], txt: [`Nach einer kurzen oder langen Rast: bis zu ${c.pb} Verbündete erhalten Heldenhafte Inspiration.`, `After a Short or Long Rest: up to ${c.pb} allies gain Heroic Inspiration.`] })
+  };
+  W.SPECIES = { orc: 'Ork', dwarf: 'Zwerg', human: 'Mensch', elf: 'Elf', gnome: 'Gnom', halfling: 'Halbling', dragonborn: 'Drachenblütiger', goliath: 'Goliath', aasimar: 'Aasimar', tiefling: 'Tiefling' };
+  W.species = n => { const k = String(n || '').toLowerCase(); return W.SPECIES[k] ? u(W.SPECIES[k], n) : tr(n); };
+  W.traitKey = n => String(n || '').toLowerCase().replace(/[’`]/g, "'").replace(/\s*\(.*?\)\s*/g, '').trim();
+  W.traits = function (d) {
+    const B = W.basics(d);
+    const c = { pb: B.pb, mods: B.mods, level: (d.classes || []).reduce((a, x) => a + x.level, 0) };
+    const res = W.resources(d);
+    const raceRes = Object.entries(d.actions || {}).filter(([k]) => k === 'race' || k === 'feat').flatMap(([, v]) => v || []).filter(a => a && a.limitedUse).map(a => a.name.toLowerCase());
+    const used = new Set();
+    const out = [];
+    const add = (kind, def) => {
+      const name = def.name, key = W.traitKey(name);
+      if (!name || W.TRAIT_SKIP.test(name) || out.some(o => o.key === key)) return;
+      const f = W.TRAIT[key] ? W.TRAIT[key](c) : null;
+      const rn = (f && f.res) || key;
+      const r = res.find(x => W.traitKey(x.name) === rn && raceRes.includes(x.name.toLowerCase())) || null;
+      if (r) used.add(r.id);
+      out.push({ kind, name, key, res: r, known: !!f, val: f && f.val, txt: f && f.txt, act: (f && f.act) || [], snippet: W.tpl(def.snippet || '', c) });
+    };
+    for (const t of ((d.race || {}).racialTraits || [])) if (t && t.definition) add('race', t.definition);
+    for (const t of d.feats || []) if (t && t.definition) add('feat', t.definition);
+    // Begrenzte Merkmale aus Volk/Talenten ohne passenden Eintrag (z. B. Homebrew)
+    for (const r of res) if (!used.has(r.id) && raceRes.includes(r.name.toLowerCase())) {
+      const key = W.traitKey(r.name);
+      const f = W.TRAIT[key] ? W.TRAIT[key](c) : null;
+      out.push({ kind: 'feat', name: r.name, key, res: r, known: !!f, val: f && f.val, txt: f && f.txt, act: (f && f.act) || [], snippet: '' });
+    }
+    return { race: (d.race || {}).fullName || '', list: out, pb: B.pb };
+  };
   // ---------- Tiergestalt: Panel ----------
   const WILD = { data: null, loaded: 0, host: null, root: null, open: false, timer: 0, view: null, lock: null, check: null };
   const charId = () => (/\/characters\/(\d+)/.exec(location.pathname) || [])[1];
@@ -1279,7 +1348,7 @@ THE SOFTWARE.
       const wrong = expect.filter(([, get, want]) => get(after) !== want).map(([label]) => tr(label));
       if (wrong.length) throw new ApiChanged(u('D&amp;D Beyond hat die Änderung nicht übernommen', 'D&amp;D Beyond did not apply the change') + ': ' + wrong.join(', '));
       WILD.keepLocal = false;
-      WILD.msg = { cls: 'ok', text: u('Auf D&amp;D Beyond gespeichert', 'Saved to D&amp;D Beyond') + (done.length ? ': ' + done.join(', ') : '') + ' ✓' };
+      WILD.msg = { cls: 'ok', text: (ch.note ? ch.note + ' · ' : '') + u('Auf D&amp;D Beyond gespeichert', 'Saved to D&amp;D Beyond') + (done.length ? ': ' + done.join(', ') : '') + ' ✓' };
       toast(WILD.msg);
     } catch (err) {
       WILD.keepLocal = true;
@@ -1488,6 +1557,7 @@ THE SOFTWARE.
     if (W.rogue(d)) m.push(['rog', '🗡️', u('Schurke', 'Rogue')]);
     if (W.masteries(d).length) m.push(['atk', '⚔️', u('Angriffe', 'Attacks')]);
     if (W.resources(d).length || W.slotsMax(d).length || W.pact(d) || W.freeSpells(d).length) m.push(['res', '🎒', u('Ressourcen', 'Resources')]);
+    if (W.traits(d).list.some(t => t.known || t.res)) m.push(['feat', '🍀', u('Merkmale', 'Traits')]);
     return m;
   }
 
@@ -1498,7 +1568,7 @@ THE SOFTWARE.
     const tr2 = u('Kampfrausch', 'Rage');
     const ta = u('Angriffe', 'Attacks');
     const tres = u('Ressourcen', 'Resources');
-    root.getElementById('ttl').textContent = WILD.mode === 'comp' ? tc : WILD.mode === 'rage' ? tr2 : WILD.mode === 'atk' ? ta : WILD.mode === 'res' ? tres : WILD.mode === 'cler' ? u('Kleriker', 'Cleric') : WILD.mode === 'pal' ? u('Paladin', 'Paladin') : WILD.mode === 'rog' ? u('Schurke', 'Rogue') : t;
+    root.getElementById('ttl').textContent = WILD.mode === 'comp' ? tc : WILD.mode === 'rage' ? tr2 : WILD.mode === 'atk' ? ta : WILD.mode === 'res' ? tres : WILD.mode === 'cler' ? u('Kleriker', 'Cleric') : WILD.mode === 'pal' ? u('Paladin', 'Paladin') : WILD.mode === 'rog' ? u('Schurke', 'Rogue') : WILD.mode === 'feat' ? u('Merkmale', 'Traits') : t;
     const at = root.getElementById('atab');
     at.setAttribute('aria-label', ta + ' / ' + u('Waffenmeisterung', 'Weapon Mastery')); at.title = at.getAttribute('aria-label');
     const rt = root.getElementById('rtab');
@@ -2051,6 +2121,32 @@ THE SOFTWARE.
     h += `</div><p class="hint">${u('Einmal pro Zug. Kritischer Treffer: auch die Würfel des Hinterhältigen Angriffs verdoppeln. „Nächster Zug“ setzt alles zurück.', 'Once per turn. Critical hit: double the Sneak Attack dice too. “Next turn” resets everything.')}</p>`;
     return h;
   }
+  // ---------- Merkmale-Menü: Volk und Talente mit fertigen Werten, Anwendungen und Knöpfen ----------
+  function featRender(d, st) {
+    const T = W.traits(d);
+    let h = `<div class="head"><div><b>${esc(d.name)}</b><small>${esc(T.race ? W.species(T.race) + ' · ' : '')}${u('Übungsbonus', 'Proficiency Bonus')} +${T.pb}</small></div></div>${restHtml()}${settingsHtml()}
+      ${WILD.msg && WILD.msg.cls === 'warn' ? `<p class="warn">${WILD.msg.text}</p>` : ''}`;
+    const card = t => {
+      const r = t.res;
+      const used = r ? resUsed(r, st) : 0, left = r ? r.max - used : 0;
+      const pips = r ? `<span class="respips">${Array.from({ length: r.max }, (_, i) => `<button class="pip respip${i < left ? ' on' : ''}" data-res="${r.id}" data-rd="${i < left ? 1 : -1}" aria-label="${i < left ? u('verbrauchen', 'spend') : u('zurück', 'regain')}"><i></i></button>`).join('')}</span>` : '';
+      const reset = r ? (r.reset === 1 ? u('kurze Rast', 'Short Rest') : r.reset === 2 ? u('lange Rast', 'Long Rest') : '') : '';
+      const txt = t.txt ? u(t.txt[0], t.txt[1]) : '';
+      return `<div class="card trait${t.known ? '' : ' unknown'}"><div class="cdhead"><b>${esc(tr(t.name))}</b>${t.val ? `<span><b>${esc(u(t.val[0], t.val[1]))}</b></span>` : ''}</div>
+        ${r ? `<div class="trres">${pips}<small>${left} / ${r.max}${reset ? ' · ' + reset : ''}</small></div>` : ''}
+        ${txt ? `<p>${txt}</p>` : t.snippet ? `<div class="rt small">${richText(t.snippet)}</div>` : ''}
+        ${t.act.length && r ? `<div class="row small tract">${t.act.map(([k, l]) => `<button class="cduse" data-tr="${k}" data-trid="${r.id}" ${left ? '' : 'disabled'}>${esc(u(l[0], l[1]))}</button>`).join('')}</div>` : ''}</div>`;
+    };
+    const race = T.list.filter(t => t.kind === 'race'), feats = T.list.filter(t => t.kind === 'feat');
+    const main = x => x.filter(t => t.known || t.res), rest = x => x.filter(t => !t.known && !t.res);
+    if (race.length) h += `<h3>🧬 ${u('Volk', 'Species')}${T.race ? ': ' + esc(W.species(T.race)) : ''}</h3>` + main(race).map(card).join('') +
+      (rest(race).length ? `<div class="trpass">${rest(race).map(t => `<p><b>${esc(tr(t.name))}.</b> ${t.snippet ? richText(t.snippet).replace(/<\/?(p|div)[^>]*>/g, ' ') : ''}</p>`).join('')}</div>` : '');
+    if (feats.length) h += `<h3>🍀 ${u('Talente', 'Feats')}</h3>` + main(feats).map(card).join('') +
+      (rest(feats).length ? `<details class="trmore"><summary>${u('Weitere Talente', 'More feats')} (${rest(feats).length})</summary>${rest(feats).map(card).join('')}</details>` : '');
+    if (!T.list.length) h += `<p class="muted">${u('Keine Merkmale aus Volk oder Talenten gefunden.', 'No species traits or feats found.')}</p>`;
+    h += `<p class="hint">${u('Anwendungen werden mit D&amp;D Beyond synchronisiert, wenn der Schalter an ist. Kurztexte unbekannter Merkmale stammen von D&amp;D Beyond.', 'Uses are synced with D&amp;D Beyond when the switch is on. Short texts of unknown traits come from D&amp;D Beyond.')}</p>`;
+    return h;
+  }
   function wildRender() {
     const d = WILD.data;
     const root = WILD.root;
@@ -2068,6 +2164,7 @@ THE SOFTWARE.
     if (WILD.mode === 'cler') { body.innerHTML = clerRender(d, wstate()); return; }
     if (WILD.mode === 'pal') { body.innerHTML = palRender(d, wstate()); return; }
     if (WILD.mode === 'rog') { body.innerHTML = rogRender(d, wstate()); return; }
+    if (WILD.mode === 'feat') { body.innerHTML = featRender(d, wstate()); return; }
     const dr = W.druid(d);
     const forms = W.forms(d);
     const st = wstate();
@@ -2184,6 +2281,29 @@ THE SOFTWARE.
       if (cfg.sync) wildSync({ limited: [{ id: C.cd.id, entityTypeId: C.cd.entityTypeId, used: used + 1, name: C.cd.name, max: C.cd.max }] });
       return;
     }
+    if (t.dataset.tr) {
+      const r = W.resources(d).find(x => String(x.id) === t.dataset.trid);
+      if (!r) return;
+      const used = resUsed(r, st);
+      if (used >= r.max) return;
+      const pb = W.basics(d).pb, k = t.dataset.tr;
+      const card = t.closest('.trait'), label = card && card.querySelector('b') ? card.querySelector('b').textContent : r.name;
+      st.res = Object.assign({}, st.res, { [r.id]: used + 1 }); wsave(st); wildRender();
+      const ch = { limited: [{ id: r.id, entityTypeId: r.entityTypeId, used: used + 1, name: r.name, max: r.max }] };
+      let msg = esc(label) + ': ' + u('1 Anwendung verbraucht', '1 use spent');
+      if (k === 'adrenaline') { ch.tempMin = pb; msg = esc(label) + ': ' + u(`Spurt als Bonusaktion, ${pb} temporäre TP`, `Dash as a Bonus Action, ${pb} Temporary HP`) + (cfg.sync ? '' : ' ' + u('(bitte auf dem Bogen eintragen)', '(please enter on the sheet)')); }
+      if (k === 'relentless') {
+        const hp = W.druid(d).hp;
+        if (hp > 1) ch.damage = hp - 1; else if (hp < 1) ch.heal = 1;
+        msg = esc(label) + ': ' + u('du fällst auf 1 TP statt auf 0', 'you drop to 1 HP instead of 0') + (cfg.sync ? '' : ' ' + u('(bitte auf dem Bogen eintragen)', '(please enter on the sheet)'));
+      }
+      if (k === 'luck-adv') msg = esc(label) + ': ' + u('Vorteil auf deinen W20-Test', 'Advantage on your D20 Test');
+      if (k === 'luck-dis') msg = esc(label) + ': ' + u('Nachteil auf den Angriffswurf gegen dich', 'Disadvantage on the attack roll against you');
+      toast({ cls: 'ok', text: msg + ' (' + (r.max - used - 1) + '/' + r.max + ').' });
+      ch.note = msg;
+      if (cfg.sync) wildSync(ch);
+      return;
+    }
     if (t.dataset.rg || t.dataset.cs) {
       const S = W.rogue(d); if (!S) return;
       const s = rogState(st);
@@ -2228,7 +2348,7 @@ THE SOFTWARE.
       const used = st.pactUsed !== undefined ? st.pactUsed : P.used;
       st.pactUsed = Math.max(0, Math.min(P.n, used + +t.dataset.pact)); wsave(st); wildRender(); return;
     }
-    if (t.dataset.rest && (WILD.mode === 'res' || WILD.mode === 'cler' || WILD.mode === 'pal' || WILD.mode === 'rog')) {
+    if (t.dataset.rest && (WILD.mode === 'res' || WILD.mode === 'cler' || WILD.mode === 'pal' || WILD.mode === 'rog' || WILD.mode === 'feat')) {
       if (W.pact(d)) st.pactUsed = 0; // Paktmagie: kurze und lange Rast
       const long = t.dataset.rest === 'long';
       // Freie Zauber (Talente usw.): nur im Panel gezählt
@@ -2529,7 +2649,7 @@ THE SOFTWARE.
       #modes button i{font-style:normal;font-size:19px;line-height:1.2}
       #modes button[aria-selected=true]{color:#fff}
       #modes .md-wild[aria-selected=true]{background:#c53131}#modes .md-comp[aria-selected=true]{background:#2e7d5b}#modes .md-rage[aria-selected=true]{background:#d35400}
-      #modes .md-atk[aria-selected=true]{background:#3d5a80}#modes .md-res[aria-selected=true]{background:#2a7f7f}#modes .md-cler[aria-selected=true]{background:#9a7209}#modes .md-pal[aria-selected=true]{background:#2f5aa8}#modes .md-rog[aria-selected=true]{background:#4a4a4a}
+      #modes .md-atk[aria-selected=true]{background:#3d5a80}#modes .md-res[aria-selected=true]{background:#2a7f7f}#modes .md-cler[aria-selected=true]{background:#9a7209}#modes .md-pal[aria-selected=true]{background:#2f5aa8}#modes .md-rog[aria-selected=true]{background:#4a4a4a}#modes .md-feat[aria-selected=true]{background:#3d7a3a}
       #panel.resmode{border-color:#2a7f7f}#panel.resmode .bar{background:#2a7f7f}#panel.resmode h3{border-color:#2a7f7f}
       .reslist{display:grid;gap:2px;margin:4px 0 8px}
       .res{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 2px;border-bottom:1px solid var(--line)}
@@ -2731,6 +2851,11 @@ THE SOFTWARE.
       .cslist{display:grid;gap:6px}.cs{text-align:left;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--card)}.cs span{display:block;font-size:12px;color:var(--muted);margin-top:2px}
       .cs.on{border-color:#4a4a4a;box-shadow:inset 0 0 0 2px #4a4a4a}.cs[disabled]{opacity:.45}
       .rga{padding:8px 10px}.rga p{margin:4px 0}
+      .trait{padding:8px 10px}.trait p{margin:4px 0;font-size:13px}.trait .rt.small{font-size:13px;color:var(--muted)}
+      .trres{display:flex;align-items:center;gap:8px;margin:2px 0}.trres small{color:var(--muted)}
+      .tract{flex-wrap:wrap;margin-top:4px}
+      .trpass{font-size:13px;color:var(--muted)}.trpass p{margin:3px 0}
+      .trmore summary{cursor:pointer;padding:6px 0;font-weight:600}
       :host(.dark) .guard{background:#3a2f12;color:#ffe3a3}:host(.dark) .guard.lock{background:#3d1714;color:#ffc9c3}
       #gear{font-size:20px}#restbtn{font-size:20px}#restbtn[aria-expanded=true]{background:rgba(255,255,255,.25);border-radius:10px}
       .restpop{display:flex;gap:8px;margin:8px 0}
